@@ -5,8 +5,15 @@ import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { LightingMood, OFFICE_ZONES, PALETTE, ZoneId } from './constants/officeData';
+import {
+  GRAPHICS_QUALITY_PRESETS,
+  GraphicsQuality,
+  GraphicsQualityPreset,
+  resolveEffectiveTargetFps,
+} from './constants/graphicsSettings';
 import { OfficeShell } from './components/OfficeShell';
 import { OfficeZones } from './components/OfficeZones';
+import { disposeOfficeSceneCaches } from './utils/resourceCleanup';
 import { OfficeSimulationEngine } from '../simulation/engine/simulationEngine';
 import { OfficeCharacters } from '../simulation/components/OfficeCharacters';
 import { BubbleDisplayMode, CharacterSnapshot } from '../simulation/types';
@@ -56,6 +63,176 @@ const StudioEnvironmentRig: React.FC = () => {
   return null;
 };
 
+export type OfficeCaptureFn = (width?: number, height?: number) => string | null;
+
+const SceneCaptureBridge: React.FC<{
+  onRegisterCaptureFn?: (fn: OfficeCaptureFn | null) => void;
+}> = ({ onRegisterCaptureFn }) => {
+  const { gl, scene, camera } = useThree();
+
+  useEffect(() => {
+    if (!onRegisterCaptureFn) return;
+    const capture: OfficeCaptureFn = (targetWidth?: number, targetHeight?: number) => {
+      try {
+        if (
+          targetWidth &&
+          targetHeight &&
+          targetWidth > 0 &&
+          targetHeight > 0 &&
+          camera instanceof THREE.PerspectiveCamera
+        ) {
+          const prevSize = new THREE.Vector2();
+          gl.getSize(prevSize);
+          const prevPixelRatio = gl.getPixelRatio();
+          const prevAspect = camera.aspect;
+          try {
+            gl.setPixelRatio(1);
+            gl.setSize(targetWidth, targetHeight, false);
+            camera.aspect = targetWidth / targetHeight;
+            camera.updateProjectionMatrix();
+            gl.render(scene, camera);
+            return gl.domElement.toDataURL('image/png');
+          } finally {
+            gl.setPixelRatio(prevPixelRatio);
+            gl.setSize(prevSize.x, prevSize.y, false);
+            camera.aspect = prevAspect;
+            camera.updateProjectionMatrix();
+            gl.render(scene, camera);
+          }
+        }
+        gl.render(scene, camera);
+        return gl.domElement.toDataURL('image/png');
+      } catch {
+        return null;
+      }
+    };
+    onRegisterCaptureFn(capture);
+    return () => onRegisterCaptureFn(null);
+  }, [camera, gl, onRegisterCaptureFn, scene]);
+
+  return null;
+};
+
+/**
+ * Adaptive demand-driven frame scheduler for Desktop/Web performance & low idle GPU/RAM load.
+ * Stops rendering completely (0 FPS) when window is minimized or hidden, and throttles FPS when unfocused.
+ */
+const DemandRenderController: React.FC<{
+  preset: GraphicsQualityPreset;
+  isWindowMinimized: boolean;
+  isWindowFocused: boolean;
+  isPaused: boolean;
+  isCameraAnimatingRef: React.MutableRefObject<boolean>;
+  invalidateTriggers: unknown[];
+  onEffectiveFpsChange?: (fps: number) => void;
+}> = ({
+  preset,
+  isWindowMinimized,
+  isWindowFocused,
+  isPaused,
+  isCameraAnimatingRef,
+  invalidateTriggers,
+  onEffectiveFpsChange,
+}) => {
+  const { invalidate, gl } = useThree();
+  const [isDocHidden, setIsDocHidden] = useState<boolean>(
+    typeof document !== 'undefined' ? document.hidden : false,
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVis = () => {
+      setIsDocHidden(document.hidden);
+      if (!document.hidden) invalidate();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [invalidate]);
+
+  useEffect(() => {
+    if (!isWindowMinimized && !isDocHidden) {
+      invalidate();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, invalidateTriggers);
+
+  useEffect(() => {
+    let rafId = 0;
+    let lastTickMs = 0;
+    let lastReportedFps = -1;
+    let cancelled = false;
+
+    const tick = (now: number) => {
+      if (cancelled) return;
+      const targetFps = resolveEffectiveTargetFps({
+        preset,
+        isWindowMinimized,
+        isDocumentHidden: isDocHidden,
+        isWindowFocused,
+        isSimulationPaused: isPaused,
+        isCameraAnimating: isCameraAnimatingRef.current,
+      });
+
+      if (targetFps !== lastReportedFps) {
+        lastReportedFps = targetFps;
+        onEffectiveFpsChange?.(targetFps);
+      }
+
+      if (targetFps > 0) {
+        const minIntervalMs = 1000 / targetFps;
+        if (now - lastTickMs >= minIntervalMs) {
+          lastTickMs = now;
+          invalidate();
+        }
+        rafId = window.requestAnimationFrame(tick);
+      } else {
+        // When minimized or completely paused+static, stop RAF polling until state changes
+        rafId = 0;
+      }
+    };
+
+    const initialFps = resolveEffectiveTargetFps({
+      preset,
+      isWindowMinimized,
+      isDocumentHidden: isDocHidden,
+      isWindowFocused,
+      isSimulationPaused: isPaused,
+      isCameraAnimating: isCameraAnimatingRef.current,
+    });
+    onEffectiveFpsChange?.(initialFps);
+
+    if (initialFps > 0) {
+      invalidate();
+      rafId = window.requestAnimationFrame(tick);
+    }
+
+    return () => {
+      cancelled = true;
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [
+    invalidate,
+    isCameraAnimatingRef,
+    isDocHidden,
+    isPaused,
+    isWindowFocused,
+    isWindowMinimized,
+    onEffectiveFpsChange,
+    preset,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      gl.renderLists.dispose();
+      disposeOfficeSceneCaches();
+    };
+  }, [gl]);
+
+  return null;
+};
+
 /**
  * Responsive Perspective camera controller with smooth damped zone/character focus,
  * full 360-degree orbit, and immediate yield on manual user interaction.
@@ -64,8 +241,20 @@ const CameraRig: React.FC<{
   selectedZone: ZoneId | null;
   characterFocusTarget: { pos: [number, number, number]; trigger: number } | null;
   resetTrigger: number;
-}> = ({ selectedZone, characterFocusTarget, resetTrigger }) => {
-  const { camera, size } = useThree();
+  autoOrbit?: boolean;
+  autoOrbitSpeed?: number;
+  pauseAutoOrbit?: boolean;
+  isTransitioningRef?: React.MutableRefObject<boolean>;
+}> = ({
+  selectedZone,
+  characterFocusTarget,
+  resetTrigger,
+  autoOrbit = false,
+  autoOrbitSpeed = 0.35,
+  pauseAutoOrbit = false,
+  isTransitioningRef,
+}) => {
+  const { camera, size, invalidate } = useThree();
   const controlsRef = useRef<OrbitControlsImpl>(null);
   const lastResetRef = useRef(resetTrigger);
   const hasMountedRef = useRef(false);
@@ -81,7 +270,8 @@ const CameraRig: React.FC<{
     return THREE.MathUtils.clamp(Math.max(distV, distH), 40, 88);
   }, [size.width, size.height]);
 
-  const isTransitioning = useRef(true);
+  const localTransitioning = useRef(true);
+  const isTransitioning = isTransitioningRef ?? localTransitioning;
   const desiredTarget = useRef(new THREE.Vector3(...DEFAULT_TARGET));
   const desiredCamPos = useRef(new THREE.Vector3(...DEFAULT_TARGET).addScaledVector(DEFAULT_CAM_DIR, baseDistance));
 
@@ -170,6 +360,10 @@ const CameraRig: React.FC<{
     }
   });
 
+  const shouldAutoRotate = Boolean(
+    autoOrbit && !pauseAutoOrbit && !selectedZone && !characterFocusTarget,
+  );
+
   return (
     <OrbitControls
       ref={controlsRef}
@@ -179,6 +373,8 @@ const CameraRig: React.FC<{
       enableRotate
       enableZoom
       enablePan
+      autoRotate={shouldAutoRotate}
+      autoRotateSpeed={autoOrbitSpeed}
       minDistance={9}
       maxDistance={105}
       minPolarAngle={0.2}
@@ -186,6 +382,10 @@ const CameraRig: React.FC<{
       onStart={() => {
         // Cancel scripted glide immediately when user interacts
         isTransitioning.current = false;
+        invalidate();
+      }}
+      onChange={() => {
+        invalidate();
       }}
     />
   );
@@ -233,9 +433,10 @@ const SunMotes: React.FC = () => {
 
 const LightingRig: React.FC<{
   mood: LightingMood;
-  isSoftwareGl: boolean;
+  enableShadows: boolean;
+  shadowMapSize: number;
   weather: LiveWeatherData | null;
-}> = ({ mood, isSoftwareGl, weather }) => {
+}> = ({ mood, enableShadows, shadowMapSize, weather }) => {
   const isGolden = mood === 'golden';
   const isRainOrStorm = weather?.condition === 'rain' || weather?.condition === 'thunderstorm';
   const isSnow = weather?.condition === 'snow';
@@ -262,9 +463,9 @@ const LightingRig: React.FC<{
         position={[-16, 24, -12]}
         intensity={sunIntensity}
         color={sunColor}
-        castShadow={!isSoftwareGl}
-        shadow-mapSize-width={2048}
-        shadow-mapSize-height={2048}
+        castShadow={enableShadows}
+        shadow-mapSize-width={shadowMapSize}
+        shadow-mapSize-height={shadowMapSize}
         shadow-camera-near={2}
         shadow-camera-far={75}
         shadow-camera-left={-28}
@@ -301,6 +502,14 @@ export interface OfficeSceneProps {
   weather: LiveWeatherData | null;
   resetTrigger: number;
   whiteboardHasUnread?: boolean;
+  autoOrbit?: boolean;
+  autoOrbitSpeed?: number;
+  pauseAutoOrbit?: boolean;
+  graphicsQuality?: GraphicsQuality;
+  isWindowMinimized?: boolean;
+  isWindowFocused?: boolean;
+  onEffectiveFpsChange?: (fps: number) => void;
+  onRegisterCaptureFn?: (fn: OfficeCaptureFn | null) => void;
   onSelectZone: (id: ZoneId | null) => void;
   onHoverZone: (id: ZoneId | null) => void;
   onSelectCharacter: (id: string | null) => void;
@@ -326,6 +535,14 @@ export const OfficeScene: React.FC<OfficeSceneProps> = ({
   weather,
   resetTrigger,
   whiteboardHasUnread = false,
+  autoOrbit = false,
+  autoOrbitSpeed = 0.35,
+  pauseAutoOrbit = false,
+  graphicsQuality = 'high',
+  isWindowMinimized = false,
+  isWindowFocused = true,
+  onEffectiveFpsChange,
+  onRegisterCaptureFn,
   onSelectZone,
   onHoverZone,
   onSelectCharacter,
@@ -338,6 +555,11 @@ export const OfficeScene: React.FC<OfficeSceneProps> = ({
 }) => {
   const isSoftwareGl = useMemo(() => detectSoftwareWebGL(), []);
   const [contextLost, setContextLost] = useState(false);
+  const cameraAnimatingRef = useRef(true);
+  const preset = GRAPHICS_QUALITY_PRESETS[graphicsQuality] ?? GRAPHICS_QUALITY_PRESETS.medium;
+  const effectiveShadows = !isSoftwareGl && preset.shadows;
+  const effectiveAntialias = !isSoftwareGl && preset.antialias;
+  const effectiveDpr = isSoftwareGl ? 1 : preset.dpr;
 
   if (contextLost) {
     return (
@@ -362,13 +584,14 @@ export const OfficeScene: React.FC<OfficeSceneProps> = ({
   return (
     <div className="relative h-full w-full select-none">
       <Canvas
-        shadows={!isSoftwareGl}
-        dpr={isSoftwareGl ? 1 : [1, 2]}
+        frameloop="demand"
+        shadows={effectiveShadows}
+        dpr={effectiveDpr}
         gl={{
-          antialias: !isSoftwareGl,
-          powerPreference: 'high-performance',
+          antialias: effectiveAntialias,
+          powerPreference: graphicsQuality === 'low' ? 'low-power' : 'default',
           toneMapping: THREE.ACESFilmicToneMapping,
-          toneMappingExposure: 1.06,
+          toneMappingExposure: preset.toneMappingExposure,
         }}
         camera={{
           position: [32, 24, 32],
@@ -395,21 +618,53 @@ export const OfficeScene: React.FC<OfficeSceneProps> = ({
         <color attach="background" args={[lightingMood === 'golden' ? '#e7dcc4' : PALETTE.backdropBg]} />
         <fog attach="fog" args={[lightingMood === 'golden' ? '#e7dcc4' : PALETTE.backdropBg, 95, 210]} />
 
-        <StudioEnvironmentRig />
-        <LightingRig mood={lightingMood} isSoftwareGl={isSoftwareGl} weather={weather} />
+        <DemandRenderController
+          preset={preset}
+          isWindowMinimized={isWindowMinimized}
+          isWindowFocused={isWindowFocused}
+          isPaused={isPaused}
+          isCameraAnimatingRef={cameraAnimatingRef}
+          onEffectiveFpsChange={onEffectiveFpsChange}
+          invalidateTriggers={[
+            selectedZone,
+            hoveredZone,
+            selectedCharacterId,
+            hoveredCharacterId,
+            characterFocusTarget,
+            lightingMood,
+            weather,
+            resetTrigger,
+            whiteboardHasUnread,
+            bubbleMode,
+            simSpeed,
+            graphicsQuality,
+          ]}
+        />
+        {preset.enableEnvMap && !isSoftwareGl && <StudioEnvironmentRig />}
+        <SceneCaptureBridge onRegisterCaptureFn={onRegisterCaptureFn} />
+        <LightingRig
+          mood={lightingMood}
+          enableShadows={effectiveShadows}
+          shadowMapSize={preset.shadowMapSize}
+          weather={weather}
+        />
         <CameraRig
           selectedZone={selectedZone}
           characterFocusTarget={characterFocusTarget}
           resetTrigger={resetTrigger}
+          autoOrbit={autoOrbit}
+          autoOrbitSpeed={autoOrbitSpeed}
+          pauseAutoOrbit={pauseAutoOrbit}
+          isTransitioningRef={cameraAnimatingRef}
         />
 
         {/* Soft ambient ground shadow halo under the floating diorama */}
-        <mesh position={[4.5, -1.05, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
+        <mesh position={[4.5, -1.05, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow={effectiveShadows}>
           <planeGeometry args={[52, 34]} />
           <meshStandardMaterial color={lightingMood === 'golden' ? '#d9cdb3' : '#dfd7c2'} roughness={1} metalness={0} />
         </mesh>
 
-        <OfficeShell weather={weather} />
+        <OfficeShell weather={weather} enableWeatherParticles={preset.enableWeatherParticles} />
         <OfficeZones
           selectedZone={selectedZone}
           hoveredZone={hoveredZone}
@@ -438,7 +693,7 @@ export const OfficeScene: React.FC<OfficeSceneProps> = ({
           onHoverCharacter={onHoverCharacter}
           onSnapshotsUpdate={onSnapshotsUpdate}
         />
-        <SunMotes />
+        {preset.enableSunMotes && <SunMotes />}
       </Canvas>
     </div>
   );

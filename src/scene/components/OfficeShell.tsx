@@ -19,7 +19,16 @@ const WindowUnit: React.FC<{
   height?: number;
   weather: LiveWeatherData | null;
   seed?: number;
-}> = ({ position, rotationY = 0, width = 3.2, height = 2.1, weather, seed = 1 }) => {
+  enableParticles?: boolean;
+}> = ({
+  position,
+  rotationY = 0,
+  width = 3.2,
+  height = 2.1,
+  weather,
+  seed = 1,
+  enableParticles = true,
+}) => {
   const frameOuterGeo = useMemo(() => getRoundedBoxGeometry(width, height, 0.72, 0.14, 0.03, true), [width, height]);
   const sillGeo = useMemo(() => getRoundedBoxGeometry(width + 0.24, 0.12, 0.88, 0.05, 0.02), [width]);
   const mullionVGeo = useMemo(() => getRoundedBoxGeometry(0.08, height - 0.18, 0.42, 0.02, 0.008, true), [height]);
@@ -32,7 +41,13 @@ const WindowUnit: React.FC<{
   return (
     <group position={position} rotation={[0, rotationY, 0]}>
       {/* Real-time local weather backdrop, particles, and glass droplets/frost */}
-      <WindowWeather width={width} height={height} weather={weather} seed={seed} />
+      <WindowWeather
+        width={width}
+        height={height}
+        weather={weather}
+        seed={seed}
+        enableParticles={enableParticles}
+      />
       {/* Thin tinted window glass */}
       <mesh material={glassMat}>
         <boxGeometry args={[width - 0.16, height - 0.16, 0.04]} />
@@ -88,7 +103,10 @@ const VineGarland: React.FC<{
   );
 };
 
-export const OfficeShell: React.FC<{ weather: LiveWeatherData | null }> = ({ weather }) => {
+export const OfficeShell: React.FC<{
+  weather: LiveWeatherData | null;
+  enableWeatherParticles?: boolean;
+}> = ({ weather, enableWeatherParticles = true }) => {
   // Base diorama slab (expanded east wing to X = +23 -> width 37, center X = +4.5)
   const slabGeo = useMemo(() => getRoundedBoxGeometry(38.4, 0.95, 23.4, 0.45, 0.08), []);
   const slabTrimGeo = useMemo(() => getRoundedBoxGeometry(38.6, 0.24, 23.6, 0.45, 0.06), []);
@@ -187,10 +205,10 @@ export const OfficeShell: React.FC<{ weather: LiveWeatherData | null }> = ({ wea
       <group position={[0, 0, -11.0]}>
         <mesh geometry={northWallGeo} material={wallMat} position={[4.5, 0, 0]} castShadow receiveShadow />
         {/* 4 Large Daylight Windows (Director, Open Workspace, Meeting Room, Content Production Room) */}
-        <WindowUnit position={[-9.8, 2.5, 0]} width={3.6} height={2.1} weather={weather} seed={1.1} />
-        <WindowUnit position={[-0.8, 2.5, 0]} width={4.2} height={2.1} weather={weather} seed={2.3} />
-        <WindowUnit position={[6.1, 2.5, 0]} width={2.2} height={2.1} weather={weather} seed={3.7} />
-        <WindowUnit position={[17.1, 2.5, 0]} width={2.6} height={2.1} weather={weather} seed={5.2} />
+        <WindowUnit position={[-9.8, 2.5, 0]} width={3.6} height={2.1} weather={weather} seed={1.1} enableParticles={enableWeatherParticles} />
+        <WindowUnit position={[-0.8, 2.5, 0]} width={4.2} height={2.1} weather={weather} seed={2.3} enableParticles={enableWeatherParticles} />
+        <WindowUnit position={[6.1, 2.5, 0]} width={2.2} height={2.1} weather={weather} seed={3.7} enableParticles={enableWeatherParticles} />
+        <WindowUnit position={[17.1, 2.5, 0]} width={2.6} height={2.1} weather={weather} seed={5.2} enableParticles={enableWeatherParticles} />
         {/* Flush Diorama Wall Cap */}
         <mesh geometry={northCapGeo} material={wallTrimMat} position={[4.5, 4.6, 0]} castShadow />
       </group>
@@ -205,8 +223,8 @@ export const OfficeShell: React.FC<{ weather: LiveWeatherData | null }> = ({ wea
           castShadow
           receiveShadow
         />
-        <WindowUnit position={[0, 2.5, -6.5]} rotationY={Math.PI / 2} width={3.6} height={2.1} weather={weather} seed={4.9} />
-        <WindowUnit position={[0, 2.5, 3.0]} rotationY={Math.PI / 2} width={3.2} height={2.1} weather={weather} seed={6.1} />
+        <WindowUnit position={[0, 2.5, -6.5]} rotationY={Math.PI / 2} width={3.6} height={2.1} weather={weather} seed={4.9} enableParticles={enableWeatherParticles} />
+        <WindowUnit position={[0, 2.5, 3.0]} rotationY={Math.PI / 2} width={3.2} height={2.1} weather={weather} seed={6.1} enableParticles={enableWeatherParticles} />
         <mesh geometry={westCapGeo} material={wallTrimMat} position={[0, 4.6, 0.4]} castShadow />
       </group>
 

@@ -1,7 +1,38 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LightingMood, OFFICE_ZONES, ZoneId } from './scene/constants/officeData';
-import { OfficeScene } from './scene/OfficeScene';
+import {
+  GraphicsQuality,
+  loadGraphicsQualitySync,
+  persistGraphicsQuality,
+} from './scene/constants/graphicsSettings';
+import { OfficeCaptureFn, OfficeScene } from './scene/OfficeScene';
 import { OfficeHUD } from './components/OfficeHUD';
+import { WallpaperSetupModal } from './components/wallpaper/WallpaperSetupModal';
+import {
+  DesktopWorkspaceModal,
+  DesktopWorkspaceTab,
+} from './components/desktop/DesktopWorkspaceModal';
+import {
+  confirmDesktopAppClose,
+  DEFAULT_WEB_RUNTIME_INFO,
+  DesktopRuntimeInfo,
+  initializeDesktopRuntime,
+  isTauriDesktopRuntime,
+  refreshDesktopRuntimeInfo,
+  restartDesktopBackend,
+  setDesktopCloseGuard,
+  toggleDesktopFullscreen,
+} from './desktop/tauriBridge';
+import {
+  resolveAutoLightingMood,
+  WallpaperConfig,
+  WallpaperHudStyle,
+} from './wallpaper/types';
+import {
+  loadWallpaperConfigSync,
+  parseWallpaperConfigFromSearch,
+  persistWallpaperConfig,
+} from './wallpaper/wallpaperUrl';
 import {
   AiStudioTab,
   AiStudioWorkspaceModal,
@@ -330,13 +361,56 @@ export default function App() {
   const [weather, setWeather] = useState<LiveWeatherData | null>(null);
   const [isWeatherLoading, setIsWeatherLoading] = useState(true);
 
-  const [simSpeed, setSimSpeed] = useState<1 | 2 | 4>(1);
-  const [isPaused, setIsPaused] = useState(false);
-  const [bubbleMode, setBubbleMode] = useState<BubbleDisplayMode>('all');
+  const initialWallpaperResolution = useMemo(() => {
+    const stored = loadWallpaperConfigSync();
+    if (typeof window === 'undefined') {
+      return { config: stored, hasUrlOverrides: false };
+    }
+    return parseWallpaperConfigFromSearch(window.location.search, stored);
+  }, []);
 
-  const [lightingMood, setLightingMood] = useState<LightingMood>('morning');
+  const [wallpaperConfig, setWallpaperConfig] = useState<WallpaperConfig>(
+    () => initialWallpaperResolution.config,
+  );
+  const [wallpaperModalOpen, setWallpaperModalOpen] = useState(false);
+  const sceneCaptureRef = useRef<OfficeCaptureFn | null>(null);
+
+  const [simSpeed, setSimSpeed] = useState<1 | 2 | 4>(() =>
+    initialWallpaperResolution.config.enabled || initialWallpaperResolution.hasUrlOverrides
+      ? initialWallpaperResolution.config.simSpeed
+      : 1,
+  );
+  const [isPaused, setIsPaused] = useState(false);
+  const [bubbleMode, setBubbleMode] = useState<BubbleDisplayMode>(() =>
+    initialWallpaperResolution.config.enabled || initialWallpaperResolution.hasUrlOverrides
+      ? initialWallpaperResolution.config.bubbleMode
+      : 'all',
+  );
+
+  const [lightingMood, setLightingMood] = useState<LightingMood>(() => {
+    const cfg = initialWallpaperResolution.config;
+    if (cfg.enabled || initialWallpaperResolution.hasUrlOverrides) {
+      return cfg.lightingSync === 'auto' ? resolveAutoLightingMood() : cfg.manualMood;
+    }
+    return 'morning';
+  });
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [resetTrigger, setResetTrigger] = useState(0);
+
+  const [desktopRuntime, setDesktopRuntime] = useState<DesktopRuntimeInfo>(
+    () => DEFAULT_WEB_RUNTIME_INFO,
+  );
+  const [desktopModalOpen, setDesktopModalOpen] = useState(false);
+  const [desktopActiveTab, setDesktopActiveTab] = useState<DesktopWorkspaceTab>('performance');
+  const [graphicsQuality, setGraphicsQuality] = useState<GraphicsQuality>(() =>
+    loadGraphicsQualitySync(isTauriDesktopRuntime()),
+  );
+  const [isWindowMinimized, setIsWindowMinimized] = useState(false);
+  const [isWindowFocused, setIsWindowFocused] = useState<boolean>(
+    typeof document !== 'undefined' ? document.hasFocus() : true,
+  );
+  const [effectiveFps, setEffectiveFps] = useState<number>(60);
+  const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
 
   // Reconcile durable IndexedDB storage on startup for Organization, Workflow & AI State
   useEffect(() => {
@@ -411,8 +485,17 @@ export default function App() {
     });
     void fetchServerAiHealth().then((health) => {
       if (!active) return;
+      const isStandaloneOffline =
+        !health.reachable &&
+        Boolean(
+          (window as unknown as { __VO_STANDALONE_WALLPAPER__?: unknown })
+            .__VO_STANDALONE_WALLPAPER__,
+        );
       setAiState((prev) => ({
         ...prev,
+        config: isStandaloneOffline
+          ? { ...prev.config, providerKind: 'mock_local' }
+          : prev.config,
         connectionStatus: {
           ...prev.connectionStatus,
           hasApiKey: health.hasApiKey,
@@ -425,10 +508,146 @@ export default function App() {
       if (!active || !snap) return;
       setAiBridgeStatus(snap);
     });
+    void initializeDesktopRuntime().then(async (rt) => {
+      if (!active) return;
+      setDesktopRuntime(rt);
+      setIsWindowMinimized(rt.isMinimized);
+      setIsWindowFocused(rt.isFocused);
+
+      // Re-sync AI bridge health & status once desktop sidecar URL & token are configured
+      if (rt.isDesktop) {
+        let info = rt;
+        if (info.backendStatus === 'starting') {
+          for (let i = 0; i < 10; i += 1) {
+            await new Promise((r) => setTimeout(r, 300));
+            if (!active) return;
+            info = await refreshDesktopRuntimeInfo();
+            setDesktopRuntime(info);
+            if (info.backendStatus !== 'starting') break;
+          }
+        }
+        const [health, snap] = await Promise.all([fetchServerAiHealth(), fetchAiBridgeStatus()]);
+        if (!active) return;
+        setAiState((prev) => ({
+          ...prev,
+          connectionStatus: {
+            ...prev.connectionStatus,
+            hasApiKey: health.hasApiKey,
+            zeroCostMode: health.zeroCostMode,
+            freeTierStatus: health.geminiFreeTierStatus ?? prev.connectionStatus.freeTierStatus,
+          },
+        }));
+        if (snap) setAiBridgeStatus(snap);
+      }
+    });
     return () => {
       active = false;
     };
   }, [engine]);
+
+  // Track window focus / minimize / fullscreen & Tauri native events cleanly
+  useEffect(() => {
+    const onFocus = () => setIsWindowFocused(true);
+    const onBlur = () => setIsWindowFocused(false);
+    const onResizeOrVis = () => {
+      const hidden = typeof document !== 'undefined' ? document.hidden : false;
+      const zeroSized =
+        typeof window !== 'undefined' && (window.outerWidth === 0 || window.outerHeight === 0);
+      setIsWindowMinimized(hidden || zeroSized);
+    };
+    const onDesktopWinState = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        isMinimized?: boolean;
+        isFocused?: boolean;
+        isFullscreen?: boolean;
+      }>).detail;
+      if (!detail) return;
+      if (typeof detail.isMinimized === 'boolean') setIsWindowMinimized(detail.isMinimized);
+      if (typeof detail.isFocused === 'boolean') setIsWindowFocused(detail.isFocused);
+      if (typeof detail.isFullscreen === 'boolean') {
+        setDesktopRuntime((prev) => ({ ...prev, isFullscreen: Boolean(detail.isFullscreen) }));
+      }
+    };
+    const onDesktopCloseRequested = () => {
+      setCloseConfirmOpen(true);
+    };
+
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('resize', onResizeOrVis);
+    document.addEventListener('visibilitychange', onResizeOrVis);
+    window.addEventListener('vo-desktop:window-state', onDesktopWinState);
+    window.addEventListener('vo-desktop:close-requested', onDesktopCloseRequested);
+
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('resize', onResizeOrVis);
+      document.removeEventListener('visibilitychange', onResizeOrVis);
+      window.removeEventListener('vo-desktop:window-state', onDesktopWinState);
+      window.removeEventListener('vo-desktop:close-requested', onDesktopCloseRequested);
+    };
+  }, []);
+
+  const hasPendingDesktopWork =
+    isRunningAiAction ||
+    isRunningResearchAction ||
+    isRunningContentAction ||
+    isRunningManagementAction ||
+    isRunningSimplifiedAction ||
+    isCheckingAiConnection ||
+    (aiBridgeStatus?.activeConcurrency ?? 0) > 0;
+
+  useEffect(() => {
+    void setDesktopCloseGuard(
+      hasPendingDesktopWork,
+      hasPendingDesktopWork
+        ? 'Proses AI / riset / penulisan konten sedang berjalan di latar belakang.'
+        : '',
+    );
+    if (!hasPendingDesktopWork) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [hasPendingDesktopWork]);
+
+  const reloadAllStatesFromStorage = useCallback(async () => {
+    const syncOrg = loadOrganizationSync();
+    const syncWf = loadWorkflowSync();
+    const syncAi = loadAiStateSync();
+    const syncRes = loadResearchSync();
+    const syncContent = loadContentSync();
+    const syncMgmt = loadManagementSync();
+    const syncSimp = loadSimplifiedStateSync();
+
+    const [orgDur, wfDur, aiDur, resDur, csDur, mgmtDur, simpDur] = await Promise.all([
+      hydrateOrganizationDurable(syncOrg),
+      hydrateWorkflowDurable(syncWf),
+      hydrateAiStateDurable(syncAi),
+      hydrateResearchDurable(syncRes),
+      hydrateContentDurable(syncContent),
+      hydrateManagementDurable(syncMgmt),
+      hydrateSimplifiedDurable(syncSimp),
+    ]);
+
+    setOrgState(orgDur);
+    setWorkflowState(wfDur.state);
+    setAiState(aiDur.state);
+    setResearchState(resDur.state);
+    setContentState(csDur.state);
+    setManagementState(mgmtDur.state);
+    setSimplifiedState(simpDur.state);
+
+    engine.syncWithOrganization(orgDur);
+    engine.syncWithTasks(wfDur.state.tasks);
+    engine.syncWithAiStatuses(aiDur.state.employeeStatuses);
+    engine.syncWithContentState(csDur.state.projects, csDur.state.drafts);
+    setSnapshots(engine.getSnapshots());
+    setGraphicsQuality(loadGraphicsQualitySync(desktopRuntime.isDesktop));
+  }, [desktopRuntime.isDesktop, engine]);
 
   const commitAiState = useCallback(
     (next: AiSystemState): AiSystemState => {
@@ -589,6 +808,173 @@ export default function App() {
     }, 1000);
     return () => window.clearInterval(timer);
   }, []);
+
+  // Auto-sync lighting mood to local computer hour when Wallpaper Mode uses auto lighting
+  useEffect(() => {
+    if (!wallpaperConfig.enabled || wallpaperConfig.lightingSync !== 'auto') return;
+    const syncMood = () => {
+      const nextMood = resolveAutoLightingMood();
+      setLightingMood((prev) => (prev === nextMood ? prev : nextMood));
+    };
+    syncMood();
+    const timer = window.setInterval(syncMood, 60_000);
+    return () => window.clearInterval(timer);
+  }, [wallpaperConfig.enabled, wallpaperConfig.lightingSync]);
+
+  const handleUpdateWallpaperConfig = useCallback((patch: Partial<WallpaperConfig>) => {
+    setWallpaperConfig((prev) => {
+      const next: WallpaperConfig = { ...prev, ...patch };
+      persistWallpaperConfig(next);
+      return next;
+    });
+    if (patch.simSpeed !== undefined) {
+      setSimSpeed(patch.simSpeed);
+    }
+    if (patch.bubbleMode !== undefined) {
+      setBubbleMode(patch.bubbleMode);
+    }
+    if (patch.lightingSync === 'auto') {
+      setLightingMood(resolveAutoLightingMood());
+    } else if (patch.manualMood !== undefined) {
+      setLightingMood(patch.manualMood);
+    }
+  }, []);
+
+  const handleToggleWallpaperMode = useCallback(
+    (enabled: boolean) => {
+      setWallpaperConfig((prev) => {
+        const next: WallpaperConfig = { ...prev, enabled };
+        persistWallpaperConfig(next);
+        if (enabled) {
+          setSimSpeed(next.simSpeed);
+          setBubbleMode(next.bubbleMode);
+          setLightingMood(next.lightingSync === 'auto' ? resolveAutoLightingMood() : next.manualMood);
+        } else {
+          setDockCollapsed(false);
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
+  const handleRegisterCaptureFn = useCallback((fn: OfficeCaptureFn | null) => {
+    sceneCaptureRef.current = fn;
+  }, []);
+
+  const handleCaptureWallpaperPng = useCallback((width?: number, height?: number): boolean => {
+    const fn = sceneCaptureRef.current;
+    if (!fn) return false;
+    const dataUrl = fn(width, height);
+    if (!dataUrl) return false;
+    const link = document.createElement('a');
+    link.href = dataUrl;
+    link.download =
+      width && width >= 3840
+        ? 'virtual-office-eteng-wowi-4k.png'
+        : 'virtual-office-eteng-wowi-wallpaper.png';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    return true;
+  }, []);
+
+  // Bridge live updates from Lively Wallpaper, Wallpaper Engine, or wrapper index.html postMessage
+  useEffect(() => {
+    const applyExternalProperty = (key: string, value: unknown) => {
+      if (key === 'hudStyle') {
+        const v = String(value) as WallpaperHudStyle;
+        if (v === 'clock' || v === 'hover' || v === 'clean' || v === 'full') {
+          handleUpdateWallpaperConfig({ hudStyle: v });
+        }
+      } else if (key === 'autoOrbit') {
+        handleUpdateWallpaperConfig({ autoOrbit: Boolean(value) });
+      } else if (key === 'autoOrbitSpeed') {
+        const num = Number(value);
+        if (Number.isFinite(num) && num >= 0.1 && num <= 2.5) {
+          handleUpdateWallpaperConfig({ autoOrbitSpeed: num });
+        }
+      } else if (key === 'lightingMode') {
+        if (value === 'auto') {
+          handleUpdateWallpaperConfig({ lightingSync: 'auto' });
+        } else if (value === 'morning' || value === 'golden') {
+          handleUpdateWallpaperConfig({ lightingSync: 'manual', manualMood: value });
+        }
+      } else if (key === 'simSpeed') {
+        const num = Number(value);
+        if (num === 1 || num === 2 || num === 4) {
+          handleUpdateWallpaperConfig({ simSpeed: num });
+        }
+      } else if (key === 'bubbleMode') {
+        if (value === 'all' || value === 'activity' || value === 'none') {
+          handleUpdateWallpaperConfig({ bubbleMode: value });
+        }
+      }
+    };
+
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; key?: string; value?: unknown } | null;
+      if (data?.type === 'VO_WALLPAPER_PROPERTY' && data.key) {
+        applyExternalProperty(data.key, data.value);
+      }
+    };
+
+    const win = window as unknown as {
+      livelyPropertyListener?: (name: string, val: unknown) => void;
+      wallpaperPropertyListener?: {
+        applyUserProperties?: (props: Record<string, { value?: unknown }>) => void;
+      };
+    };
+
+    const prevLively = win.livelyPropertyListener;
+    win.livelyPropertyListener = (name: string, val: unknown) => {
+      if (name === 'hudStyle') {
+        const map = ['clock', 'hover', 'clean', 'full'] as const;
+        applyExternalProperty('hudStyle', map[Number(val)] ?? 'clock');
+      } else if (name === 'autoOrbit') {
+        applyExternalProperty('autoOrbit', Boolean(val));
+      } else if (name === 'autoOrbitSpeed') {
+        applyExternalProperty('autoOrbitSpeed', Number(val));
+      } else if (name === 'lightingMode') {
+        const idx = Number(val);
+        applyExternalProperty('lightingMode', idx === 2 ? 'golden' : idx === 1 ? 'morning' : 'auto');
+      } else if (name === 'simSpeed') {
+        const idx = Number(val);
+        applyExternalProperty('simSpeed', idx === 2 ? 4 : idx === 1 ? 2 : 1);
+      } else if (name === 'bubbleMode') {
+        const bMap = ['all', 'activity', 'none'] as const;
+        applyExternalProperty('bubbleMode', bMap[Number(val)] ?? 'activity');
+      }
+      prevLively?.(name, val);
+    };
+
+    win.wallpaperPropertyListener = {
+      applyUserProperties: (properties) => {
+        if (!properties) return;
+        if (properties.hudstyle?.value !== undefined) {
+          applyExternalProperty('hudStyle', properties.hudstyle.value);
+        }
+        if (properties.autoorbit?.value !== undefined) {
+          applyExternalProperty('autoOrbit', properties.autoorbit.value);
+        }
+        if (properties.lightingsync?.value !== undefined) {
+          applyExternalProperty('lightingMode', properties.lightingsync.value);
+        }
+        if (properties.simspeed?.value !== undefined) {
+          applyExternalProperty('simSpeed', properties.simspeed.value);
+        }
+        if (properties.bubblemode?.value !== undefined) {
+          applyExternalProperty('bubbleMode', properties.bubblemode.value);
+        }
+      },
+    };
+
+    window.addEventListener('message', onMessage);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      win.livelyPropertyListener = prevLively;
+    };
+  }, [handleUpdateWallpaperConfig]);
 
   const refreshWeather = useCallback(async () => {
     setIsWeatherLoading(true);
@@ -1461,16 +1847,39 @@ export default function App() {
     [aiState, commitAiState, commitSimplifiedState, getAiProvider, opsActiveActorId, orgState, simplifiedState],
   );
 
+  const anyModalOpen =
+    orgModalOpen ||
+    opsModalOpen ||
+    aiModalOpen ||
+    researchModalOpen ||
+    contentModalOpen ||
+    managementModalOpen ||
+    whiteboardModalOpen ||
+    wallpaperModalOpen ||
+    desktopModalOpen ||
+    closeConfirmOpen;
+
   useEffect(() => {
-    const anyModalOpen =
-      orgModalOpen ||
-      opsModalOpen ||
-      aiModalOpen ||
-      researchModalOpen ||
-      contentModalOpen ||
-      managementModalOpen ||
-      whiteboardModalOpen;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'F11') {
+        e.preventDefault();
+        void toggleDesktopFullscreen().then((nextFs) => {
+          setDesktopRuntime((prev) => ({ ...prev, isFullscreen: nextFs }));
+        });
+        return;
+      }
+      if (e.key === 'Escape' && closeConfirmOpen) {
+        setCloseConfirmOpen(false);
+        return;
+      }
+      if (e.key === 'Escape' && desktopModalOpen) {
+        setDesktopModalOpen(false);
+        return;
+      }
+      if (e.key === 'Escape' && wallpaperModalOpen) {
+        setWallpaperModalOpen(false);
+        return;
+      }
       if (e.key === 'Escape' && whiteboardModalOpen) {
         setWhiteboardModalOpen(false);
         return;
@@ -1507,7 +1916,9 @@ export default function App() {
       ) {
         return;
       }
-      if (e.key === 'h' || e.key === 'H') {
+      if (e.key === 'w' || e.key === 'W') {
+        setWallpaperModalOpen(true);
+      } else if (e.key === 'h' || e.key === 'H') {
         setDockCollapsed((prev) => !prev);
       } else if (e.key === ' ') {
         e.preventDefault();
@@ -1531,16 +1942,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    aiModalOpen,
-    contentModalOpen,
-    handleResetView,
-    managementModalOpen,
-    opsModalOpen,
-    orgModalOpen,
-    researchModalOpen,
-    whiteboardModalOpen,
-  ]);
+  }, [anyModalOpen, handleResetView, aiModalOpen, closeConfirmOpen, contentModalOpen, desktopModalOpen, managementModalOpen, opsModalOpen, orgModalOpen, researchModalOpen, wallpaperModalOpen, whiteboardModalOpen]);
 
   const activeDivisionCount = orgState.divisions.filter((d) => d.isActive).length;
   const pendingApprovalCount = workflowState.approvals.filter((a) => a.status === 'Pending').length;
@@ -1577,6 +1979,14 @@ export default function App() {
         weather={weather}
         resetTrigger={resetTrigger}
         whiteboardHasUnread={simplifiedState.notifications.some((n) => !n.read)}
+        autoOrbit={wallpaperConfig.enabled && wallpaperConfig.autoOrbit}
+        autoOrbitSpeed={wallpaperConfig.autoOrbitSpeed}
+        pauseAutoOrbit={anyModalOpen || newTaskMenuOpen}
+        graphicsQuality={graphicsQuality}
+        isWindowMinimized={isWindowMinimized}
+        isWindowFocused={isWindowFocused}
+        onEffectiveFpsChange={setEffectiveFps}
+        onRegisterCaptureFn={handleRegisterCaptureFn}
         onSelectZone={handleSelectZone}
         onHoverZone={setHoveredZone}
         onSelectCharacter={setSelectedCharacterId}
@@ -1642,7 +2052,55 @@ export default function App() {
         onToggleMood={() => setLightingMood((m) => (m === 'morning' ? 'golden' : 'morning'))}
         onResetView={handleResetView}
         onToggleDock={() => setDockCollapsed((c) => !c)}
+        wallpaperConfig={wallpaperConfig}
+        onOpenWallpaperSetup={() => setWallpaperModalOpen(true)}
+        onExitWallpaperMode={() => handleToggleWallpaperMode(false)}
+        onToggleWallpaperAutoOrbit={() =>
+          handleUpdateWallpaperConfig({ autoOrbit: !wallpaperConfig.autoOrbit })
+        }
+        graphicsQuality={graphicsQuality}
+        isDesktopRuntime={desktopRuntime.isDesktop}
+        onOpenDesktopCenter={(tab = 'performance') => {
+          setDesktopActiveTab(tab);
+          setDesktopModalOpen(true);
+        }}
       />
+
+      {/* Desktop Sidecar Error Recovery Banner */}
+      {desktopRuntime.isDesktop && desktopRuntime.backendStatus === 'error' && (
+        <div className="fixed left-1/2 top-4 z-40 flex max-w-xl -translate-x-1/2 items-center justify-between gap-3 rounded-xl border border-[#c87653] bg-[#fff5ef] px-4 py-2.5 text-xs text-[#6e2d13] shadow-lg">
+          <span>
+            <strong>Sidecar Backend Lokal Bermasalah:</strong>{' '}
+            {desktopRuntime.backendError ?? 'Gagal terhubung ke server AI lokal.'}
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={async () => {
+                const updated = await restartDesktopBackend();
+                setDesktopRuntime(updated);
+                if (updated.backendStatus === 'ready') {
+                  const snap = await fetchAiBridgeStatus();
+                  if (snap) setAiBridgeStatus(snap);
+                }
+              }}
+              className="rounded-lg bg-[#c87653] px-2.5 py-1 font-semibold text-white hover:bg-[#b56644]"
+            >
+              Restart Sidecar
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDesktopActiveTab('runtime');
+                setDesktopModalOpen(true);
+              }}
+              className="rounded-lg border border-[#c87653]/50 bg-white px-2.5 py-1 font-semibold text-[#6e2d13]"
+            >
+              Detail
+            </button>
+          </div>
+        </div>
+      )}
 
       <OrganizationWorkspaceModal
         isOpen={orgModalOpen}
@@ -2455,6 +2913,88 @@ export default function App() {
             setSimplifiedState(fresh);
           }}
         />
+      )}
+      <WallpaperSetupModal
+        isOpen={wallpaperModalOpen}
+        config={wallpaperConfig}
+        onUpdateConfig={handleUpdateWallpaperConfig}
+        onToggleWallpaperMode={handleToggleWallpaperMode}
+        onCaptureWallpaperPng={handleCaptureWallpaperPng}
+        onClose={() => setWallpaperModalOpen(false)}
+      />
+
+      <DesktopWorkspaceModal
+        isOpen={desktopModalOpen}
+        initialTab={desktopActiveTab}
+        runtimeInfo={desktopRuntime}
+        graphicsQuality={graphicsQuality}
+        effectiveFps={effectiveFps}
+        isWindowMinimized={isWindowMinimized}
+        isWindowFocused={isWindowFocused}
+        liveStates={{
+          orgState,
+          workflowState,
+          aiState,
+          researchState,
+          contentState,
+          managementState,
+          simplifiedState,
+        }}
+        onChangeGraphicsQuality={(q) => {
+          setGraphicsQuality(q);
+          persistGraphicsQuality(q);
+        }}
+        onRestartBackend={async () => {
+          const updated = await restartDesktopBackend();
+          setDesktopRuntime(updated);
+          if (updated.backendStatus === 'ready') {
+            const snap = await fetchAiBridgeStatus();
+            if (snap) setAiBridgeStatus(snap);
+          }
+        }}
+        onToggleFullscreen={async () => {
+          const nextFs = await toggleDesktopFullscreen();
+          setDesktopRuntime((prev) => ({ ...prev, isFullscreen: nextFs }));
+        }}
+        onAfterDataRestored={reloadAllStatesFromStorage}
+        onClose={() => setDesktopModalOpen(false)}
+      />
+
+      {closeConfirmOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#2c251e]/55 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Konfirmasi Tutup Aplikasi Desktop"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-[#dfd4c0] bg-[#fffcf5] p-5 shadow-2xl">
+            <h3 className="text-base font-bold text-[#3b332b]">
+              Pekerjaan Masih Berjalan di Latar Belakang
+            </h3>
+            <p className="mt-2 text-xs leading-relaxed text-[#5c5146]">
+              Saat ini ada proses AI / riset / penulisan konten yang sedang berlangsung. Menutup aplikasi sekarang akan menghentikan tugas tersebut dan mematikan backend sidecar lokal.
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setCloseConfirmOpen(false)}
+                className="rounded-xl border border-[#dfd4c0] bg-[#faf4e8] px-3.5 py-2 text-xs font-semibold text-[#3b332b] hover:bg-[#f2e8d5]"
+              >
+                Lanjutkan Kerja
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCloseConfirmOpen(false);
+                  void confirmDesktopAppClose();
+                }}
+                className="rounded-xl bg-[#c87653] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#b56644]"
+              >
+                Tetap Tutup Aplikasi
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </main>
   );

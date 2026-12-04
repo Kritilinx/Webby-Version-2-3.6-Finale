@@ -1,4 +1,4 @@
-import { AiProviderKind, FreeGeminiModelId } from './types';
+import type { AiProviderKind, FreeGeminiModelId } from './types.ts';
 
 /**
  * Centralized Zero-Cost Guard (Absolute Rp0 Mandate).

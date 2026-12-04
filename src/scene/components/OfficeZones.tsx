@@ -3,8 +3,7 @@ import * as THREE from 'three';
 import { OFFICE_ZONES, PALETTE, ZoneId } from '../constants/officeData';
 import { WORKSTATIONS, transformLocalToWorld } from '../constants/workstations';
 import { getRoundedBoxGeometry, getOvalDiscGeometry } from '../utils/geometry';
-import { getMatteMaterial } from '../utils/materials';
-import { getWovenRugTexture } from '../utils/textures';
+import { getMatteMaterial, getRugMaterial } from '../utils/materials';
 import {
   WorkstationDesk,
   ReceptionCounter,
@@ -42,14 +41,10 @@ const WovenRug: React.FC<{
     () => (oval ? getOvalDiscGeometry(width, 0.025, depth, 0.01) : getRoundedBoxGeometry(width, 0.024, depth, 0.22, 0.008)),
     [width, depth, oval],
   );
-  const mat = useMemo(() => {
-    const tex = getWovenRugTexture(baseColor, trimColor, pattern);
-    return new THREE.MeshStandardMaterial({
-      map: tex,
-      roughness: 0.92,
-      metalness: 0,
-    });
-  }, [baseColor, trimColor, pattern]);
+  const mat = useMemo(
+    () => getRugMaterial(baseColor, trimColor, pattern),
+    [baseColor, trimColor, pattern],
+  );
 
   return <mesh geometry={geo} material={mat} position={position} receiveShadow />;
 };

@@ -406,3 +406,21 @@ export function getContactShadowTexture(): THREE.CanvasTexture {
   textureCache.set(key, tex);
   return tex;
 }
+
+export function getTextureCacheStats(): { count: number; keys: string[] } {
+  return {
+    count: textureCache.size,
+    keys: Array.from(textureCache.keys()),
+  };
+}
+
+export function disposeTextureCache(): number {
+  let disposed = 0;
+  for (const tex of textureCache.values()) {
+    tex.dispose();
+    disposed += 1;
+  }
+  textureCache.clear();
+  return disposed;
+}
+

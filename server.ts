@@ -1,8 +1,10 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import express, { Express } from 'express';
+import express from 'express';
+import type { Express, Request, Response, NextFunction } from 'express';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import {
   DEFAULT_FREE_MODEL,
@@ -21,12 +23,76 @@ import type {
   FreeGeminiModelId,
   GeminiFreeTierStatus,
 } from './src/ai/types.ts';
+import { DEFAULT_WALLPAPER_CONFIG } from './src/wallpaper/types.ts';
+import { parseWallpaperConfigFromSearch } from './src/wallpaper/wallpaperUrl.ts';
+import {
+  buildLivelyInfoJson,
+  buildLivelyPropertiesJson,
+  buildWallpaperEngineProjectJson,
+  buildWallpaperReadmeTxt,
+} from './src/wallpaper/wallpaperExporter.ts';
+import { buildZipBytes } from './src/wallpaper/zipBuilder.ts';
+import type { ZipFileEntry } from './src/wallpaper/zipBuilder.ts';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+dotenv.config();
 
-const PORT = Number(process.env.PORT) || 3000;
+if (process.env.VO_DATA_DIR?.trim()) {
+  const dataEnvPath = path.join(path.resolve(process.env.VO_DATA_DIR.trim()), '.env');
+  if (fs.existsSync(dataEnvPath)) {
+    dotenv.config({ path: dataEnvPath, override: false });
+  }
+}
+
+function resolveRuntimeDirname(): string {
+  if (typeof __dirname === 'string' && __dirname) {
+    return __dirname;
+  }
+  if (typeof import.meta?.url === 'string' && import.meta.url) {
+    return path.dirname(fileURLToPath(import.meta.url));
+  }
+  return process.cwd();
+}
+
+function resolveStaticDistDir(): string {
+  if (process.env.VO_STATIC_DIST_DIR?.trim()) {
+    return path.resolve(process.env.VO_STATIC_DIST_DIR.trim());
+  }
+  const baseDir = resolveRuntimeDirname();
+  const candidates = [
+    path.resolve(baseDir, 'dist'),
+    path.resolve(baseDir, '..', 'dist'),
+    path.resolve(process.cwd(), 'dist'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.join(candidate, 'index.html'))) {
+      return candidate;
+    }
+  }
+  return candidates[0];
+}
+
+const PORT = process.env.PORT !== undefined && process.env.PORT !== ''
+  ? Number(process.env.PORT)
+  : 3000;
 const MAX_TRANSIENT_ATTEMPTS = 3;
+
+const DESKTOP_ALLOWED_ORIGINS = new Set([
+  'http://tauri.localhost',
+  'https://tauri.localhost',
+  'tauri://localhost',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+]);
+
+function constantTimeTokenMatch(expected: string, provided: string | undefined): boolean {
+  if (!provided) return false;
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(provided, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
 
 function resolveThinkingLevel(level: unknown): ThinkingLevel {
   if (level === 'MINIMAL') return ThinkingLevel.MINIMAL;
@@ -564,6 +630,7 @@ export interface CreateAiBridgeOptions {
   maxJitterMs?: number;
   initialProvider?: AiProviderKind;
   initialAllowMockFallback?: boolean;
+  desktopToken?: string;
 }
 
 function todayKey(now = Date.now()): string {
@@ -574,6 +641,7 @@ export function createAiBridgeApp(options: CreateAiBridgeOptions = {}): {
   app: Express;
   getBridgeSnapshot: () => AiBridgeStatusSnapshot;
   resetBridgeStateForTest: () => void;
+  setActivePort: (boundPort: number) => void;
 } {
   const apiKeyProvider = options.apiKeyProvider ?? (() => getConfiguredApiKey());
   const geminiClientFactory = options.geminiClientFactory ?? createServerGeminiClient;
@@ -704,6 +772,81 @@ export function createAiBridgeApp(options: CreateAiBridgeOptions = {}): {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
+  const desktopToken = options.desktopToken ?? process.env.VO_DESKTOP_TOKEN?.trim() ?? '';
+  const isDesktopMode = Boolean(desktopToken || process.env.VO_DESKTOP_MODE === '1' || process.env.VO_LOCAL_ONLY === '1');
+  const isLocalOnly = process.env.VO_LOCAL_ONLY === '1' || Boolean(desktopToken);
+  const runtimeMode: 'installer' | 'portable' | 'web' = !isDesktopMode
+    ? 'web'
+    : process.env.VO_PORTABLE_MODE === '1'
+      ? 'portable'
+      : 'installer';
+  let activePort = PORT;
+
+  // Strict CORS + Desktop Session Token verification for local sidecar protection
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    const origin = req.header('origin');
+    if (origin && isDesktopMode) {
+      if (!DESKTOP_ALLOWED_ORIGINS.has(origin)) {
+        res.status(403).json({
+          ok: false,
+          code: 'FORBIDDEN_ORIGIN',
+          message: 'Origin is not authorized to access local Virtual Office desktop backend.',
+        });
+        return;
+      }
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-VO-Desktop-Token');
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+
+    // Minimal readiness probe remains available on loopback for Tauri startup health poll
+    if (req.path === '/ai/health') {
+      next();
+      return;
+    }
+
+    if (desktopToken) {
+      const provided = req.header('x-vo-desktop-token');
+      if (!constantTimeTokenMatch(desktopToken, provided)) {
+        res.status(401).json({
+          ok: false,
+          code: 'UNAUTHORIZED_DESKTOP_CLIENT',
+          message: 'Valid X-VO-Desktop-Token header is required for local desktop backend calls.',
+        });
+        return;
+      }
+    }
+
+    next();
+  });
+
+  // Safe local desktop runtime & memory telemetry (never exposes secrets or env keys)
+  app.get('/api/desktop/metrics', (_req, res) => {
+    const mem = process.memoryUsage();
+    res.json({
+      ok: true,
+      pid: process.pid,
+      uptimeSec: Math.round(process.uptime()),
+      port: activePort,
+      localOnly: isLocalOnly,
+      desktopMode: isDesktopMode,
+      runtimeMode,
+      memory: {
+        rssBytes: mem.rss,
+        heapTotalBytes: mem.heapTotal,
+        heapUsedBytes: mem.heapUsed,
+        externalBytes: mem.external,
+        arrayBuffersBytes: mem.arrayBuffers ?? 0,
+      },
+    });
+  });
+
   // Health & safe configuration metadata (NEVER returns GEMINI_API_KEY)
   app.get('/api/ai/health', (_req, res) => {
     const snap = getBridgeSnapshot();
@@ -717,7 +860,10 @@ export function createAiBridgeApp(options: CreateAiBridgeOptions = {}): {
       geminiFreeTierStatus: snap.geminiFreeTierStatus,
       hasApiKey: snap.apiKeyConfigured,
       isPaused: snap.isPaused,
-      port: PORT,
+      port: activePort,
+      localOnly: isLocalOnly,
+      desktopMode: isDesktopMode,
+      runtimeMode,
       endpointBase: '/api/ai',
       supportedFreeModels: Array.from(FREE_MODEL_ALLOWLIST),
       defaultModel: DEFAULT_FREE_MODEL,
@@ -1455,6 +1601,138 @@ export function createAiBridgeApp(options: CreateAiBridgeOptions = {}): {
     }
   });
 
+  app.get('/api/wallpaper/check-target', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl) {
+      res.status(400).json({ ok: false, reachable: false, status: null, message: 'URL wajib diisi.' });
+      return;
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      res.status(400).json({ ok: false, reachable: false, status: null, message: 'Format URL tidak valid.' });
+      return;
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      res.status(400).json({ ok: false, reachable: false, status: null, message: 'Protokol harus HTTP/HTTPS.' });
+      return;
+    }
+    const host = parsed.hostname.toLowerCase();
+    const isPrivateIp =
+      /^(10\.|127\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|0\.|\[::1\])/i.test(host);
+    if (isPrivateIp && host !== '127.0.0.1' && host !== 'localhost') {
+      res.status(400).json({ ok: false, reachable: false, status: null, message: 'Host privat tidak diizinkan.' });
+      return;
+    }
+    try {
+      const upstream = await fetch(parsed.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(4500),
+      });
+      const isAuthRedirect = upstream.status >= 300 && upstream.status < 400;
+      const isOk = upstream.status >= 200 && upstream.status < 300;
+      res.json({
+        ok: true,
+        reachable: isOk,
+        requiresLogin: isAuthRedirect,
+        status: upstream.status,
+      });
+    } catch {
+      res.json({
+        ok: true,
+        reachable: false,
+        requiresLogin: false,
+        status: null,
+      });
+    }
+  });
+
+  app.get('/api/wallpaper/standalone.zip', async (req, res) => {
+    try {
+      const queryIdx = req.originalUrl.indexOf('?');
+      const searchStr = queryIdx >= 0 ? req.originalUrl.slice(queryIdx) : '';
+      const parsed = parseWallpaperConfigFromSearch(searchStr, DEFAULT_WALLPAPER_CONFIG);
+      const standaloneConfig = { ...parsed.config, enabled: true };
+
+      const distDir = resolveStaticDistDir();
+      const distIndex = path.join(distDir, 'index.html');
+      if (!fs.existsSync(distIndex) && process.env.VO_DISABLE_VITE !== '1') {
+        const { build } = await import('vite');
+        await build({ logLevel: 'silent' });
+      }
+
+      if (!fs.existsSync(distIndex)) {
+        res.status(500).json({ ok: false, message: 'Gagal menyiapkan build standalone wallpaper.' });
+        return;
+      }
+
+      const entries: ZipFileEntry[] = [];
+      const collectDistFiles = (dir: string, relBase = '') => {
+        for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, item.name);
+          const rel = relBase ? `${relBase}/${item.name}` : item.name;
+          if (item.isDirectory()) {
+            collectDistFiles(full, rel);
+          } else if (item.isFile() && !item.name.endsWith('.map')) {
+            if (rel === 'index.html') {
+              let html = fs.readFileSync(full, 'utf8');
+              html = html
+                .replace(/(src|href)="\/assets\//g, '$1="./assets/')
+                .replace(/(src|href)="\/src\/assets\//g, '$1="./src/assets/')
+                .replace(/\s+crossorigin(?:="[^"]*")?/g, '');
+              const injectScript = `<script>window.__VO_STANDALONE_WALLPAPER__=${JSON.stringify(
+                standaloneConfig,
+              )};</script>`;
+              html = html.includes('</head>')
+                ? html.replace('</head>', `  ${injectScript}\n  </head>`)
+                : `${injectScript}\n${html}`;
+              entries.push({ name: 'index.html', content: html });
+            } else {
+              entries.push({ name: rel, content: new Uint8Array(fs.readFileSync(full)) });
+            }
+          }
+        }
+      };
+
+      collectDistFiles(distDir);
+
+      const baseUrlForMeta =
+        typeof req.query.baseUrl === 'string' && req.query.baseUrl.trim()
+          ? req.query.baseUrl.trim()
+          : `${req.protocol}://${req.get('host') ?? 'localhost:3000'}`;
+
+      entries.push({ name: 'LivelyInfo.json', content: buildLivelyInfoJson(baseUrlForMeta) });
+      entries.push({
+        name: 'LivelyProperties.json',
+        content: buildLivelyPropertiesJson(standaloneConfig),
+      });
+      entries.push({
+        name: 'project.json',
+        content: buildWallpaperEngineProjectJson(standaloneConfig),
+      });
+      entries.push({
+        name: 'README-PASANG-WALLPAPER.txt',
+        content: buildWallpaperReadmeTxt(baseUrlForMeta, standaloneConfig),
+      });
+
+      const zipBytes = buildZipBytes(entries);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        'attachment; filename="VirtualOffice-EtengWowi-LiveWallpaper.zip"',
+      );
+      res.setHeader('Content-Length', String(zipBytes.byteLength));
+      res.send(Buffer.from(zipBytes));
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        message: sanitizeErrorText(err instanceof Error ? err.message : 'Gagal membuat paket ZIP.'),
+      });
+    }
+  });
+
   // Always return clean JSON errors for any /api/* route (prevents Express HTML error pages)
   app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     const errObj = (err && typeof err === 'object' ? err : {}) as { status?: number; message?: string; type?: string };
@@ -1479,14 +1757,24 @@ export function createAiBridgeApp(options: CreateAiBridgeOptions = {}): {
     resetBridgeStateForTest: () => {
       bridge = createInitialState();
     },
+    setActivePort: (boundPort: number) => {
+      activePort = boundPort;
+    },
   };
 }
 
 export async function startServer(): Promise<void> {
-  const { app } = createAiBridgeApp();
+  const { app, setActivePort } = createAiBridgeApp();
+  const isLocalOnly = process.env.VO_LOCAL_ONLY === '1' || Boolean(process.env.VO_DESKTOP_TOKEN);
+  const disableStatic = process.env.VO_DISABLE_STATIC === '1';
+  const bindHost = isLocalOnly ? '127.0.0.1' : '0.0.0.0';
+  const distDir = resolveStaticDistDir();
 
-  if (process.env.NODE_ENV === 'production') {
-    const distDir = path.resolve(__dirname, 'dist');
+  if (disableStatic) {
+    app.get('/', (_req, res) => {
+      res.json({ ok: true, mode: 'desktop-sidecar-api', localOnly: isLocalOnly });
+    });
+  } else if (process.env.NODE_ENV === 'production') {
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
@@ -1500,9 +1788,14 @@ export async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   }
 
-  const httpServer = app.listen(PORT, '0.0.0.0', () => {
-    const distNotice = fs.existsSync(path.resolve(__dirname, 'dist')) ? ' (dist present)' : '';
-    console.log(`Virtual Office server running at http://localhost:${PORT}${distNotice} [ZERO_COST_MODE=${ZERO_COST_MODE}]`);
+  const httpServer = app.listen(PORT, bindHost, () => {
+    const addr = httpServer.address();
+    const actualPort = typeof addr === 'object' && addr ? addr.port : PORT;
+    setActivePort(actualPort);
+    const distNotice = !disableStatic && fs.existsSync(distDir) ? ' (dist present)' : '';
+    console.log(
+      `Virtual Office server running at http://${bindHost}:${actualPort}${distNotice} [ZERO_COST_MODE=${ZERO_COST_MODE}] [LOCAL_ONLY=${isLocalOnly}]`,
+    );
   });
   httpServer.requestTimeout = 90_000;
 
@@ -1521,9 +1814,11 @@ process.on('unhandledRejection', (reason) => {
   console.error('[Unhandled Rejection]', sanitizeErrorText(String(reason)));
 });
 
-const isMainEntry = process.argv[1]
-  ? path.resolve(process.argv[1]) === path.resolve(__filename)
-  : false;
+const isMainEntry =
+  process.env.VO_SIDECAR_AUTOSTART === '1' ||
+  (typeof import.meta?.url === 'string' &&
+    Boolean(process.argv[1]) &&
+    path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url)));
 
 if (isMainEntry) {
   void startServer();

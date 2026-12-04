@@ -7,6 +7,7 @@ import {
   TrackedField,
 } from '../types';
 import { scoreProductCandidate } from './productScoring';
+import { desktopApiFetch } from '../../services/desktopApiClient';
 
 export function unknownField<T>(note = 'Tidak tersedia / Belum diverifikasi'): TrackedField<T> {
   return {
@@ -581,7 +582,7 @@ export async function inspectPublicShopeeUrl(url: string): Promise<PublicShopeeI
     };
   }
   try {
-    const res = await fetch('/api/research/inspect-public-url', {
+    const res = await desktopApiFetch('/api/research/inspect-public-url', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: localParse.canonicalUrl }),

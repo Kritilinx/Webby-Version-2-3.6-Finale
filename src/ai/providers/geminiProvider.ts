@@ -14,6 +14,7 @@ import {
   AiProviderGenerateRequest,
   AiProviderGenerateResponse,
 } from './aiProvider';
+import { buildDesktopApiHeaders, resolveDesktopApiUrl } from '../../services/desktopApiClient';
 
 interface ServerHealthPayload {
   ok?: boolean;
@@ -64,9 +65,7 @@ interface ServerBridgePayload {
 }
 
 function resolveAiUrl(baseUrl: string, endpointPath: string): string {
-  const cleanBase = baseUrl.trim().replace(/\/+$/, '');
-  const cleanPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
-  return cleanBase ? `${cleanBase}${cleanPath}` : cleanPath;
+  return resolveDesktopApiUrl(baseUrl, endpointPath);
 }
 
 function toProviderErrorCode(code: unknown, httpStatus?: number): AiProviderErrorCode {
@@ -116,7 +115,8 @@ export async function fetchServerAiHealth(baseUrl = ''): Promise<{
   geminiFreeTierStatus?: GeminiFreeTierStatus;
 }> {
   try {
-    const res = await fetch(resolveAiUrl(baseUrl, '/api/ai/health'));
+    const headers = buildDesktopApiHeaders();
+    const res = await fetch(resolveAiUrl(baseUrl, '/api/ai/health'), headers ? { headers } : undefined);
     if (!res.ok) return { reachable: false, hasApiKey: false, zeroCostMode: true };
     const parsed = await parseJsonSafely<ServerHealthPayload>(res);
     if (!parsed.ok) return { reachable: false, hasApiKey: false, zeroCostMode: true };
@@ -133,7 +133,8 @@ export async function fetchServerAiHealth(baseUrl = ''): Promise<{
 
 export async function fetchAiBridgeStatus(baseUrl = ''): Promise<AiBridgeStatusSnapshot | null> {
   try {
-    const res = await fetch(resolveAiUrl(baseUrl, '/api/ai/bridge/status'));
+    const headers = buildDesktopApiHeaders();
+    const res = await fetch(resolveAiUrl(baseUrl, '/api/ai/bridge/status'), headers ? { headers } : undefined);
     if (!res.ok) return null;
     const parsed = await parseJsonSafely<ServerBridgePayload>(res);
     if (!parsed.ok || !parsed.data.bridge) return null;
@@ -150,7 +151,7 @@ export async function pauseAiBridge(
   try {
     const res = await fetch(resolveAiUrl(baseUrl, '/api/ai/bridge/pause'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildDesktopApiHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ reason }),
     });
     const parsed = await parseJsonSafely<ServerBridgePayload>(res);
@@ -167,7 +168,7 @@ export async function resumeAiBridge(
   try {
     const res = await fetch(resolveAiUrl(baseUrl, '/api/ai/bridge/resume'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildDesktopApiHeaders({ 'Content-Type': 'application/json' }),
     });
     const parsed = await parseJsonSafely<ServerBridgePayload>(res);
     if (!parsed.ok) return { ok: false, bridge: null, error: 'Invalid server response.' };
@@ -188,7 +189,7 @@ export async function switchAiBridgeProvider(
   try {
     const res = await fetch(resolveAiUrl(baseUrl, '/api/ai/bridge/provider'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildDesktopApiHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ providerKind: localCheck.providerId }),
     });
     const parsed = await parseJsonSafely<ServerBridgePayload>(res);
@@ -214,7 +215,7 @@ export async function syncAiBridgeConfig(
   try {
     const res = await fetch(resolveAiUrl(baseUrl, '/api/ai/bridge/config'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildDesktopApiHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(patch),
     });
     const parsed = await parseJsonSafely<ServerBridgePayload>(res);
@@ -235,7 +236,7 @@ export async function retryAiBridgeFailed(
   try {
     const res = await fetch(resolveAiUrl(baseUrl, '/api/ai/bridge/retry-failed'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildDesktopApiHeaders({ 'Content-Type': 'application/json' }),
     });
     const parsed = await parseJsonSafely<ServerBridgePayload>(res);
     if (!parsed.ok) return { ok: false, clearedFailedCount: 0, bridge: null, error: 'Invalid server response.' };
@@ -285,7 +286,7 @@ export class GeminiFreeTierProvider implements AiProvider {
     try {
       res = await fetch(resolveAiUrl(this.baseUrl, '/api/ai/check-connection'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildDesktopApiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ model: modelId, provider: 'gemini_free' }),
         signal: controller.signal,
       });
@@ -362,7 +363,7 @@ export class GeminiFreeTierProvider implements AiProvider {
     try {
       res = await fetch(resolveAiUrl(this.baseUrl, '/api/ai/generate'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildDesktopApiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           provider: 'gemini_free',
           model: modelId,

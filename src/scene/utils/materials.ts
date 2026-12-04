@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { PALETTE } from '../constants/officeData';
-import { getWoodFloorTexture, getWallPanelTexture, getContactShadowTexture } from './textures';
+import {
+  getWoodFloorTexture,
+  getWallPanelTexture,
+  getContactShadowTexture,
+  getWovenRugTexture,
+} from './textures';
 
 const matCache = new Map<string, THREE.Material>();
 
@@ -97,3 +102,39 @@ export function getContactShadowMaterial(opacity = 0.7): THREE.MeshBasicMaterial
   matCache.set(key, mat);
   return mat;
 }
+
+export function getRugMaterial(
+  baseColor: string,
+  trimColor: string,
+  pattern: 'solid' | 'dots' | 'stripes' = 'solid',
+): THREE.MeshStandardMaterial {
+  const key = `rug_mat_${baseColor}_${trimColor}_${pattern}`;
+  const existing = matCache.get(key);
+  if (existing) return existing as THREE.MeshStandardMaterial;
+
+  const mat = new THREE.MeshStandardMaterial({
+    map: getWovenRugTexture(baseColor, trimColor, pattern),
+    roughness: 0.92,
+    metalness: 0,
+  });
+  matCache.set(key, mat);
+  return mat;
+}
+
+export function getMaterialCacheStats(): { count: number; keys: string[] } {
+  return {
+    count: matCache.size,
+    keys: Array.from(matCache.keys()),
+  };
+}
+
+export function disposeMaterialCache(): number {
+  let disposed = 0;
+  for (const mat of matCache.values()) {
+    mat.dispose();
+    disposed += 1;
+  }
+  matCache.clear();
+  return disposed;
+}
+

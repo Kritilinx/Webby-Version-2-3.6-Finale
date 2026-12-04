@@ -13,21 +13,29 @@ import {
   CloudSnow,
   CloudSun,
   Crosshair,
+  HardDrive,
+  LogOut,
   MapPin,
   MessageCircle,
+  Monitor,
   Moon,
+  Orbit,
   Pause,
   PenTool,
   Play,
   RefreshCw,
   RotateCcw,
   ShoppingBag,
+  SlidersHorizontal,
   Sun,
   Sunset,
   UserCheck,
   Users,
   X,
 } from 'lucide-react';
+import { WallpaperConfig } from '../wallpaper/types';
+import { DesktopWorkspaceTab } from './desktop/DesktopWorkspaceModal';
+import { GraphicsQuality } from '../scene/constants/graphicsSettings';
 import { ManagementWorkspaceTab } from '../management/types';
 import { LightingMood, OFFICE_ZONES, ZoneId } from '../scene/constants/officeData';
 import { SIMPLIFIED_WORKFLOW_ENABLED } from '../simplified/featureFlag';
@@ -94,6 +102,13 @@ interface OfficeHUDProps {
   onToggleMood: () => void;
   onResetView: () => void;
   onToggleDock: () => void;
+  wallpaperConfig: WallpaperConfig;
+  onOpenWallpaperSetup: () => void;
+  onExitWallpaperMode: () => void;
+  onToggleWallpaperAutoOrbit: () => void;
+  graphicsQuality?: GraphicsQuality;
+  isDesktopRuntime?: boolean;
+  onOpenDesktopCenter?: (tab?: DesktopWorkspaceTab) => void;
 }
 
 export const OfficeHUD: React.FC<OfficeHUDProps> = ({
@@ -145,8 +160,40 @@ export const OfficeHUD: React.FC<OfficeHUDProps> = ({
   onToggleMood,
   onResetView,
   onToggleDock,
+  wallpaperConfig,
+  onOpenWallpaperSetup,
+  onExitWallpaperMode,
+  onToggleWallpaperAutoOrbit,
+  graphicsQuality = 'high',
+  onOpenDesktopCenter,
 }) => {
   const [teamOpen, setTeamOpen] = useState(false);
+  const [wallpaperDrawerOpen, setWallpaperDrawerOpen] = useState(false);
+  const [hoverHudActive, setHoverHudActive] = useState(false);
+
+  const isCompactWallpaperHud = wallpaperConfig.enabled && wallpaperConfig.hudStyle !== 'full';
+
+  React.useEffect(() => {
+    if (!isCompactWallpaperHud || wallpaperConfig.hudStyle !== 'hover') {
+      setHoverHudActive(false);
+      return;
+    }
+    let timer: number | undefined;
+    const bump = () => {
+      setHoverHudActive(true);
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        setHoverHudActive(false);
+      }, 3200);
+    };
+    window.addEventListener('pointermove', bump, { passive: true });
+    window.addEventListener('pointerdown', bump, { passive: true });
+    return () => {
+      window.removeEventListener('pointermove', bump);
+      window.removeEventListener('pointerdown', bump);
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [isCompactWallpaperHud, wallpaperConfig.hudStyle]);
 
   const activeCharacter = selectedCharacterId ? snapshots.find((c) => c.id === selectedCharacterId) : null;
   const hoverCharacter =
@@ -190,6 +237,428 @@ export const OfficeHUD: React.FC<OfficeHUDProps> = ({
         return <CloudSnow className="h-3.5 w-3.5 text-[#6b9ac4]" />;
     }
   };
+
+  const renderWallpaperHud = () => {
+    const showClockWidget =
+      wallpaperConfig.hudStyle === 'clock' ||
+      (wallpaperConfig.hudStyle === 'hover' && (hoverHudActive || wallpaperDrawerOpen)) ||
+      wallpaperDrawerOpen;
+    const showTopActions =
+      wallpaperConfig.hudStyle === 'clock' ||
+      (wallpaperConfig.hudStyle === 'hover' && (hoverHudActive || wallpaperDrawerOpen || newTaskMenuOpen)) ||
+      wallpaperDrawerOpen ||
+      Boolean(newTaskMenuOpen);
+    const showHoverTooltip =
+      Boolean(hoverCharacter || hoveredWhiteboard || hoveredReceptionDesk || hoverZoneInfo);
+
+    return (
+      <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-4 sm:p-5">
+        {/* Top Row */}
+        <div className="flex items-start justify-between gap-4">
+          <div
+            className={`transition-opacity duration-300 ${
+              showClockWidget ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
+            }`}
+          >
+            <div className="rounded-2xl border border-[#dfd4c0]/90 bg-[#fffcf5]/88 px-4 py-3 shadow-sm backdrop-blur-md">
+              <div className="flex items-baseline justify-between gap-4">
+                <span className="text-2xl font-bold tracking-tight text-[#3b332b] tabular-nums">
+                  {clockInfo.time}
+                </span>
+                <span className="text-xs font-semibold text-[#5c8d6d] whitespace-nowrap">
+                  {snapshots.length} Staff Active
+                </span>
+              </div>
+              <div className="mt-0.5 flex items-center gap-2 text-xs text-[#6e6357] whitespace-nowrap">
+                <span className="font-medium text-[#3b332b]">{companyName}</span>
+                <span aria-hidden="true">·</span>
+                <span>{clockInfo.period}</span>
+                <span aria-hidden="true">·</span>
+                <span>{clockInfo.dateLabel}</span>
+              </div>
+              <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-[#6e6357] whitespace-nowrap">
+                {renderWeatherIcon()}
+                {weather ? (
+                  <>
+                    <span className="font-semibold text-[#3b332b] tabular-nums">{weather.temperatureC}°C</span>
+                    <span>{weather.label}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="inline-flex items-center gap-1">
+                      <MapPin className="h-3 w-3 text-[#8c7d6b]" aria-hidden="true" />
+                      <span>{weather.locationName}</span>
+                    </span>
+                  </>
+                ) : (
+                  <span>Syncing local weather…</span>
+                )}
+                <button
+                  type="button"
+                  onClick={onRefreshWeather}
+                  title="Refresh local weather"
+                  aria-label="Refresh local weather"
+                  className="ml-0.5 rounded-md p-0.5 text-[#7c6e5e] hover:bg-[#f2e8d5] hover:text-[#3b332b] transition-colors"
+                >
+                  <RefreshCw className={`h-3 w-3 ${isWeatherLoading ? 'animate-spin' : ''}`} />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-col items-end gap-2">
+            {SIMPLIFIED_WORKFLOW_ENABLED &&
+              simplifiedState &&
+              onCreateSimplifiedAutoTask &&
+              onCreateSimplifiedManualTask &&
+              onOpenWhiteboard && (
+                <div
+                  className={`transition-opacity duration-300 ${
+                    showTopActions
+                      ? 'pointer-events-auto opacity-100'
+                      : 'pointer-events-none opacity-0'
+                  }`}
+                >
+                  <NewTaskCard
+                    simplifiedState={simplifiedState}
+                    isBusy={isRunningSimplifiedAction}
+                    isMenuOpen={newTaskMenuOpen}
+                    openSignal={newTaskOpenSignal}
+                    onMenuOpenChange={onNewTaskMenuOpenChange}
+                    onCreateAutoAffiliateTask={onCreateSimplifiedAutoTask}
+                    onCreateManualAffiliateTask={onCreateSimplifiedManualTask}
+                    onOpenWhiteboard={onOpenWhiteboard}
+                  />
+                </div>
+              )}
+
+            {showHoverTooltip && (
+              <div className="rounded-xl border border-[#dfd4c0] bg-[#fffcf5]/95 px-3.5 py-2 shadow-sm transition-opacity duration-150">
+                {hoverCharacter ? (
+                  <div className="flex items-center gap-2 text-xs text-[#3b332b] whitespace-nowrap">
+                    <span
+                      className="inline-block h-2.5 w-2.5 rounded-sm shrink-0"
+                      style={{ backgroundColor: hoverCharacter.accentColor }}
+                    />
+                    <span className="font-semibold">{hoverCharacter.name}</span>
+                    <span className="text-[#6e6357]" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="text-[#6e6357]">{hoverCharacter.currentActivity}</span>
+                  </div>
+                ) : hoveredWhiteboard ? (
+                  <div className="flex items-center gap-2 text-xs text-[#3b332b] whitespace-nowrap">
+                    <span className="inline-block h-2.5 w-2.5 rounded-sm shrink-0 bg-[#c87653]" />
+                    <span className="font-semibold">Whiteboard Meeting Room</span>
+                    <span className="text-[#6e6357]" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="text-[#6e6357]">Klik untuk buka Laporan</span>
+                  </div>
+                ) : hoveredReceptionDesk ? (
+                  <div className="flex items-center gap-2 text-xs text-[#3b332b] whitespace-nowrap">
+                    <span className="inline-block h-2.5 w-2.5 rounded-sm shrink-0 bg-[#5c8d6d]" />
+                    <span className="font-semibold">Curved Reception Desk</span>
+                    <span className="text-[#6e6357]" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="text-[#6e6357]">Klik untuk buka New Task</span>
+                  </div>
+                ) : hoverZoneInfo ? (
+                  <div className="flex items-center gap-2 text-xs text-[#3b332b] whitespace-nowrap">
+                    <span
+                      className="inline-block h-2.5 w-2.5 rounded-sm shrink-0"
+                      style={{ backgroundColor: hoverZoneInfo.accentColor }}
+                    />
+                    <span className="font-semibold">{hoverZoneInfo.name}</span>
+                    <span className="text-[#6e6357]" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="text-[#6e6357]">Click to inspect</span>
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Bottom Area: Character/Zone Inspectors + Discreet Desktop Control Drawer */}
+        <div className="flex flex-col items-center gap-2.5">
+          {activeCharacter && (
+            <div className="pointer-events-auto w-full max-w-xl rounded-2xl border border-[#dfd4c0] bg-[#fffcf5]/96 px-5 py-3.5 shadow-md">
+              <div className="flex items-start justify-between gap-4">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-[#6e6357]">
+                    <span
+                      className="inline-block h-2.5 w-2.5 rounded-sm shrink-0"
+                      style={{ backgroundColor: activeCharacter.accentColor }}
+                    />
+                    <span className="font-medium text-[#3b332b]">{activeCharacter.role}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{activeCharacter.department}</span>
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-baseline justify-between gap-2">
+                    <div className="flex flex-wrap items-baseline gap-2">
+                      <h2 className="text-base font-bold text-[#3b332b]">{activeCharacter.name}</h2>
+                      <span className="font-mono text-[11px] text-[#8d8072]">
+                        ID: {activeCharacter.employeeId ?? activeCharacter.id}
+                      </span>
+                    </div>
+                    <span className="text-xs font-semibold text-[#5c8d6d]">{activeCharacter.workStatus}</span>
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#5c5146]">
+                    <span>
+                      <strong className="font-semibold text-[#3b332b]">Activity:</strong>{' '}
+                      {activeCharacter.currentActivity}
+                    </span>
+                    <span aria-hidden="true" className="text-[#b8ab99]">
+                      ·
+                    </span>
+                    <span>
+                      <strong className="font-semibold text-[#3b332b]">Location:</strong>{' '}
+                      {activeCharacter.currentLocationName}
+                    </span>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onOpenAiStudio('profiles', activeCharacter.id)}
+                    className="inline-flex items-center gap-1 rounded-xl border border-[#dfd4c0] bg-[#faf4e8] px-2.5 py-2 text-xs font-semibold text-[#3b332b] hover:bg-[#f2e8d5]"
+                  >
+                    <Bot className="h-3.5 w-3.5 text-[#5c8d6d]" />
+                    <span>AI</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenOperations(
+                        activeCharacter.activeTaskId ? 'task_detail' : 'my_tasks',
+                        activeCharacter.activeTaskId ?? null,
+                        activeCharacter.id,
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded-xl bg-[#3b332b] px-2.5 py-2 text-xs font-semibold text-white hover:bg-[#52473c]"
+                  >
+                    <ClipboardList className="h-3.5 w-3.5" />
+                    <span>Tasks</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenOrganization('profile', activeCharacter.id)}
+                    className="inline-flex items-center gap-1 rounded-xl bg-[#5c8d6d] px-2.5 py-2 text-xs font-semibold text-white hover:bg-[#4e7a5d]"
+                  >
+                    <UserCheck className="h-3.5 w-3.5" />
+                    <span>Profile</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSelectCharacter(null)}
+                    aria-label="Close character inspector"
+                    className="rounded-xl border border-[#dfd4c0] bg-[#faf4e8] p-2 text-[#5c5146] hover:bg-[#f2e8d5]"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeZoneInfo && (
+            <div className="pointer-events-auto w-full max-w-2xl rounded-2xl border border-[#dfd4c0] bg-[#fffcf5]/96 px-5 py-3.5 shadow-md">
+              <div className="flex items-start justify-between gap-4">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 text-xs text-[#6e6357]">
+                    <span
+                      className="inline-block h-2.5 w-2.5 rounded-sm shrink-0"
+                      style={{ backgroundColor: activeZoneInfo.accentColor }}
+                    />
+                    <span className="font-medium text-[#3b332b]">Zone {activeZoneInfo.code}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{activeZoneInfo.department}</span>
+                  </div>
+                  <h2 className="mt-0.5 text-base font-bold text-[#3b332b]">{activeZoneInfo.name}</h2>
+                  <p className="mt-1 text-xs leading-relaxed text-[#6e6357]">{activeZoneInfo.description}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onSelectZone(null)}
+                  aria-label="Return to full office overview"
+                  className="shrink-0 rounded-xl border border-[#dfd4c0] bg-[#faf4e8] p-2 text-[#5c5146] hover:bg-[#f2e8d5]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Full Function Drawer in Wallpaper Mode */}
+          {wallpaperDrawerOpen && (
+            <div className="pointer-events-auto flex max-w-[94vw] flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-[#dfd4c0] bg-[#fffcf5]/96 p-3 shadow-lg backdrop-blur-md">
+              <button
+                type="button"
+                onClick={() => onOpenResearch('dashboard')}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#c87653] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#b56644]"
+              >
+                <ShoppingBag className="h-3.5 w-3.5" />
+                <span>
+                  {pendingProductApprovalCount > 0
+                    ? `Product Research (${pendingProductApprovalCount})`
+                    : 'Product Research'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenContentProduction('dashboard')}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#7c5295] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#694380]"
+              >
+                <PenTool className="h-3.5 w-3.5" />
+                <span>
+                  {pendingContentApprovalCount > 0
+                    ? `Content Studio (${pendingContentApprovalCount})`
+                    : 'Content Studio'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenAiStudio('monitor')}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#dfd4c0] bg-[#faf4e8] px-3 py-1.5 text-xs font-semibold text-[#3b332b] hover:bg-[#f2e8d5]"
+              >
+                <Bot className="h-3.5 w-3.5 text-[#5c8d6d]" />
+                <span>AI Studio</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenOperations('dashboard')}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#3b332b] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#52473c]"
+              >
+                <ClipboardList className="h-3.5 w-3.5" />
+                <span>{pendingApprovalCount > 0 ? `Operations (${pendingApprovalCount})` : 'Operations'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenManagement('director_dashboard')}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#2d6a4f] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#23543e]"
+              >
+                <Briefcase className="h-3.5 w-3.5" />
+                <span>
+                  {pendingUnifiedApprovalCount > 0
+                    ? `Management (${pendingUnifiedApprovalCount})`
+                    : 'Management'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenOrganization('overview')}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#5c8d6d] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#4e7a5d]"
+              >
+                <Building2 className="h-3.5 w-3.5" />
+                <span>Organization</span>
+              </button>
+              <button
+                type="button"
+                onClick={onTogglePause}
+                className="inline-flex items-center gap-1 rounded-xl border border-[#dfd4c0] bg-[#faf4e8] px-2.5 py-1.5 text-xs font-medium text-[#3b332b] hover:bg-[#f2e8d5]"
+              >
+                {isPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+                <span>{isPaused ? 'Resume' : 'Pause'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onToggleMood}
+                className="inline-flex items-center gap-1 rounded-xl border border-[#dfd4c0] bg-[#faf4e8] px-2.5 py-1.5 text-xs font-medium text-[#3b332b] hover:bg-[#f2e8d5]"
+              >
+                {lightingMood === 'morning' ? (
+                  <Sun className="h-3.5 w-3.5 text-[#d99b26]" />
+                ) : (
+                  <Sunset className="h-3.5 w-3.5 text-[#d9825b]" />
+                )}
+                <span>{lightingMood === 'morning' ? 'Morning' : 'Golden'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onResetView}
+                className="inline-flex items-center gap-1 rounded-xl border border-[#dfd4c0] bg-[#faf4e8] px-2.5 py-1.5 text-xs font-medium text-[#3b332b] hover:bg-[#f2e8d5]"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>Reset View</span>
+              </button>
+            </div>
+          )}
+
+          {/* Discreet Corner Launcher */}
+          <div className="flex w-full items-center justify-end">
+            <div
+              className={`pointer-events-auto flex items-center gap-1.5 rounded-2xl border border-[#dfd4c0]/80 bg-[#fffcf5]/80 p-1.5 shadow-sm backdrop-blur-md transition-opacity duration-300 ${
+                wallpaperConfig.hudStyle === 'clean' && !wallpaperDrawerOpen
+                  ? 'opacity-35 hover:opacity-100 focus-within:opacity-100'
+                  : wallpaperConfig.hudStyle === 'hover' && !hoverHudActive && !wallpaperDrawerOpen
+                    ? 'opacity-25 hover:opacity-100 focus-within:opacity-100'
+                    : 'opacity-95 hover:opacity-100'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => setWallpaperDrawerOpen((o) => !o)}
+                className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  wallpaperDrawerOpen
+                    ? 'bg-[#3b332b] text-white'
+                    : 'text-[#3b332b] hover:bg-[#f2e8d5]'
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 text-[#5c8d6d]" />
+                <span>Kontrol Kantor</span>
+              </button>
+              <button
+                type="button"
+                onClick={onToggleWallpaperAutoOrbit}
+                title="Toggle Auto-Orbit 360°"
+                className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                  wallpaperConfig.autoOrbit
+                    ? 'bg-[#5c8d6d] text-white'
+                    : 'text-[#5c5146] hover:bg-[#f2e8d5]'
+                }`}
+              >
+                <Orbit className="h-3.5 w-3.5" />
+                <span>Orbit</span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenWallpaperSetup}
+                title="Pengaturan & Ekspor Wallpaper PC (W)"
+                className="inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-medium text-[#3b332b] hover:bg-[#f2e8d5] whitespace-nowrap"
+              >
+                <Monitor className="h-3.5 w-3.5 text-[#c87653]" />
+                <span>Wallpaper PC</span>
+              </button>
+              {onOpenDesktopCenter && (
+                <button
+                  type="button"
+                  onClick={() => onOpenDesktopCenter('performance')}
+                  title="Performa 3D, Backup & Migrasi Data Desktop"
+                  className="inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-medium text-[#3b332b] hover:bg-[#f2e8d5] whitespace-nowrap"
+                >
+                  <HardDrive className="h-3.5 w-3.5 text-[#5c8d6d]" />
+                  <span>Desktop ({graphicsQuality.toUpperCase()})</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onExitWallpaperMode}
+                title="Kembali ke Tampilan Penuh"
+                className="inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-medium text-[#5c5146] hover:bg-[#f2e8d5] hover:text-[#3b332b] whitespace-nowrap"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span>Keluar Wallpaper</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  if (isCompactWallpaperHud) {
+    return renderWallpaperHud();
+  }
 
   return (
     <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-4 sm:p-5">
@@ -781,6 +1250,32 @@ export const OfficeHUD: React.FC<OfficeHUDProps> = ({
                 <RotateCcw className="h-3.5 w-3.5" />
                 <span>Reset View</span>
               </button>
+
+              <button
+                type="button"
+                onClick={onOpenWallpaperSetup}
+                title="Pasang kantor sebagai Wallpaper PC (W)"
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#5c8d6d] ${
+                  wallpaperConfig.enabled
+                    ? 'border-[#5c8d6d] bg-[#5c8d6d] text-white'
+                    : 'border-[#dfd4c0] bg-[#faf4e8] text-[#3b332b] hover:bg-[#f2e8d5]'
+                }`}
+              >
+                <Monitor className="h-3.5 w-3.5" />
+                <span>Wallpaper PC</span>
+              </button>
+
+              {onOpenDesktopCenter && (
+                <button
+                  type="button"
+                  onClick={() => onOpenDesktopCenter('performance')}
+                  title="Performa 3D (Low/Med/High), Backup & Migrasi Desktop"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#dfd4c0] bg-[#faf4e8] px-2.5 py-1.5 text-xs font-semibold text-[#3b332b] hover:bg-[#f2e8d5] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#5c8d6d]"
+                >
+                  <HardDrive className="h-3.5 w-3.5 text-[#5c8d6d]" />
+                  <span>Desktop ({graphicsQuality.toUpperCase()})</span>
+                </button>
+              )}
             </div>
           </div>
         )}

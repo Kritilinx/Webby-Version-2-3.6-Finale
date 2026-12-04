@@ -8,6 +8,7 @@ interface WindowWeatherProps {
   height: number;
   weather: LiveWeatherData | null;
   seed?: number;
+  enableParticles?: boolean;
 }
 
 const skyTextureCache = new Map<string, THREE.CanvasTexture>();
@@ -455,7 +456,44 @@ const ClearSkyAccents: React.FC<{ w: number; h: number; isDay: boolean; seed: nu
   );
 };
 
-export const WindowWeather: React.FC<WindowWeatherProps> = ({ width, height, weather, seed = 1 }) => {
+export function getWindowWeatherCacheStats(): { count: number } {
+  const extra =
+    (rainDropGlassTex ? 1 : 0) + (frostGlassTex ? 1 : 0) + (softDiscTex ? 1 : 0);
+  return { count: skyTextureCache.size + extra };
+}
+
+export function disposeWindowWeatherCache(): number {
+  let count = 0;
+  for (const tex of skyTextureCache.values()) {
+    tex.dispose();
+    count += 1;
+  }
+  skyTextureCache.clear();
+  if (rainDropGlassTex) {
+    rainDropGlassTex.dispose();
+    rainDropGlassTex = null;
+    count += 1;
+  }
+  if (frostGlassTex) {
+    frostGlassTex.dispose();
+    frostGlassTex = null;
+    count += 1;
+  }
+  if (softDiscTex) {
+    softDiscTex.dispose();
+    softDiscTex = null;
+    count += 1;
+  }
+  return count;
+}
+
+export const WindowWeather: React.FC<WindowWeatherProps> = ({
+  width,
+  height,
+  weather,
+  seed = 1,
+  enableParticles = true,
+}) => {
   const condition: WeatherCondition = weather?.condition ?? 'clear';
   const isDay = weather?.isDay ?? true;
 
@@ -470,6 +508,7 @@ export const WindowWeather: React.FC<WindowWeatherProps> = ({ width, height, wea
   const rainGlassMatRef = useRef<THREE.MeshBasicMaterial>(null);
 
   useFrame(({ clock }, delta) => {
+    if (!enableParticles) return;
     const safeDelta = Math.min(delta, 0.05);
     const t = clock.getElapsedTime();
 
@@ -496,7 +535,7 @@ export const WindowWeather: React.FC<WindowWeatherProps> = ({ width, height, wea
       </mesh>
 
       {/* Lightning Flash Layer */}
-      {condition === 'thunderstorm' && (
+      {enableParticles && condition === 'thunderstorm' && (
         <mesh position={[0, 0, -0.15]}>
           <planeGeometry args={[apertureW, apertureH]} />
           <meshBasicMaterial
@@ -512,25 +551,26 @@ export const WindowWeather: React.FC<WindowWeatherProps> = ({ width, height, wea
       )}
 
       {/* Weather-specific 3D Animated Layers inside the window aperture */}
-      {(condition === 'clear' || condition === 'partly_cloudy') && (
+      {enableParticles && (condition === 'clear' || condition === 'partly_cloudy') && (
         <ClearSkyAccents w={apertureW} h={apertureH} isDay={isDay} seed={seed} />
       )}
 
-      {(condition === 'partly_cloudy' || condition === 'cloudy' || condition === 'fog') && (
-        <DriftingClouds
-          w={apertureW}
-          h={apertureH}
-          isDay={isDay}
-          dense={condition === 'cloudy' || condition === 'fog'}
-          seed={seed}
-        />
-      )}
+      {enableParticles &&
+        (condition === 'partly_cloudy' || condition === 'cloudy' || condition === 'fog') && (
+          <DriftingClouds
+            w={apertureW}
+            h={apertureH}
+            isDay={isDay}
+            dense={condition === 'cloudy' || condition === 'fog'}
+            seed={seed}
+          />
+        )}
 
-      {(condition === 'rain' || condition === 'thunderstorm') && (
+      {enableParticles && (condition === 'rain' || condition === 'thunderstorm') && (
         <RainStreaks w={apertureW} h={apertureH} intense={condition === 'thunderstorm'} seed={seed} />
       )}
 
-      {condition === 'snow' && <SnowFlakes w={apertureW} h={apertureH} seed={seed} />}
+      {enableParticles && condition === 'snow' && <SnowFlakes w={apertureW} h={apertureH} seed={seed} />}
 
       {/* Wet / Frosted / Misty Glass Surface Overlay */}
       {(condition === 'rain' || condition === 'thunderstorm') && (

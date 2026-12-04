@@ -265,3 +265,21 @@ export function createWallWithOpeningsGeometry(
   return geo;
 }
 
+export function getGeometryCacheStats(): { count: number; keys: string[] } {
+  return {
+    count: geometryCache.size,
+    keys: Array.from(geometryCache.keys()),
+  };
+}
+
+export function disposeGeometryCache(): number {
+  let disposed = 0;
+  for (const geo of geometryCache.values()) {
+    geo.dispose();
+    disposed += 1;
+  }
+  geometryCache.clear();
+  return disposed;
+}
+
+
