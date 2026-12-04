@@ -1,8 +1,14 @@
 node_modules/
 build/
 dist/
+dist-desktop/
 coverage/
 .DS_Store
 *.log
 .env*
 !.env.example
+.desktop-build-cache/
+.desktop-benchmark-tmp/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/resources/runtime/node.exe

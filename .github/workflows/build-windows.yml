@@ -1,0 +1,160 @@
+name: Build Windows Desktop Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Build Windows Installer & Portable
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable (MSVC x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Ensure Windows NSIS toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            Write-Host "Installing NSIS via Chocolatey..." -ForegroundColor Yellow
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "Gagal memasang NSIS dengan exit code $LASTEXITCODE"
+            }
+          } else {
+            Write-Host "NSIS ditemukan: $((Get-Command makensis).Source)" -ForegroundColor Green
+          }
+
+      - name: Install npm dependencies from lockfile
+        run: npm ci
+
+      - name: Run TypeScript type check
+        run: npm run lint
+
+      - name: Build frontend static bundle
+        run: npm run build
+
+      - name: Run full test suite
+        run: npm test
+
+      - name: Validate PowerShell build script syntax
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "scripts/build-windows.ps1").Path,
+            [ref]$tokens,
+            [ref]$errors
+          ) | Out-Null
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            throw "PowerShell parser menemukan $($errors.Count) error di scripts/build-windows.ps1"
+          }
+          Write-Host "PowerShell AST parser validation passed with 0 errors." -ForegroundColor Green
+
+      - name: Build Desktop Sidecar, NSIS Installer, Optional MSI, and Portable ZIP
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows.ps1
+
+      - name: Verify release outputs and enforce secret/env hygiene
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = Resolve-Path "dist-desktop"
+
+          $setupExe = Join-Path $outDir "VirtualOfficeAI-Setup.exe"
+          $portableZip = Join-Path $outDir "VirtualOfficeAI-Portable.zip"
+          $mainExe = Join-Path $outDir "VirtualOfficeAI.exe"
+          $msiFile = Join-Path $outDir "VirtualOfficeAI.msi"
+          $reportFile = Join-Path $outDir "BUILD-REPORT.txt"
+
+          if (-not (Test-Path $setupExe) -or ((Get-Item $setupExe).Length -lt 1048576)) {
+            throw "VALIDASI GAGAL: VirtualOfficeAI-Setup.exe tidak ditemukan atau ukurannya tidak valid."
+          }
+          if (-not (Test-Path $portableZip) -or ((Get-Item $portableZip).Length -lt 10485760)) {
+            throw "VALIDASI GAGAL: VirtualOfficeAI-Portable.zip tidak ditemukan atau ukurannya tidak valid."
+          }
+          if (-not (Test-Path $mainExe)) {
+            throw "VALIDASI GAGAL: VirtualOfficeAI.exe tidak ditemukan di dist-desktop."
+          }
+
+          # Verify required entries inside VirtualOfficeAI-Portable.zip & forbid any .env file
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($portableZip)
+          try {
+            $entries = $zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }
+            $requiredInZip = @(
+              "VirtualOfficeAI-Portable/VirtualOfficeAI.exe",
+              "VirtualOfficeAI-Portable/backend/server.cjs",
+              "VirtualOfficeAI-Portable/runtime/node.exe",
+              "VirtualOfficeAI-Portable/resources/app.ico",
+              "VirtualOfficeAI-Portable/portable.flag",
+              "VirtualOfficeAI-Portable/README.txt",
+              "VirtualOfficeAI-Portable/data/.env.example"
+            )
+            foreach ($req in $requiredInZip) {
+              if ($entries -notcontains $req) {
+                throw "VALIDASI PORTABLE GAGAL: Entri wajib '$req' tidak ada di dalam VirtualOfficeAI-Portable.zip"
+              }
+            }
+            $envInZip = $entries | Where-Object { $_ -match '(^|/)\.env($|\.)' -and $_ -notmatch '\.env\.example$' }
+            if ($envInZip) {
+              throw "PELANGGARAN KEAMANAN: File .env ditemukan di dalam VirtualOfficeAI-Portable.zip: $($envInZip -join ', ')"
+            }
+          } finally {
+            $zip.Dispose()
+          }
+
+          # Verify zero .env files anywhere in dist-desktop
+          $leaked = Get-ChildItem -Path $outDir -Recurse -Force | Where-Object { $_.Name -like ".env*" -and $_.Name -ne ".env.example" }
+          if ($leaked) {
+            throw "PELANGGARAN KEAMANAN: File .env ditemukan di folder dist-desktop."
+          }
+
+          if (Test-Path $msiFile) {
+            Write-Host "Optional MSI output verified: VirtualOfficeAI.msi" -ForegroundColor Green
+          } else {
+            Write-Warning "Optional MSI (VirtualOfficeAI.msi) tidak tersedia pada build ini. Lihat BUILD-REPORT.txt untuk detail kegagalan."
+          }
+
+          if (Test-Path $reportFile) {
+            Get-Content $reportFile | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+
+      - name: Upload Windows Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VirtualOfficeAI-Windows-Release
+          path: dist-desktop/
+          if-no-files-found: error
+          retention-days: 30
