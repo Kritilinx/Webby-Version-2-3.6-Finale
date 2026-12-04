@@ -1,7 +1,8 @@
 ; Virtual Office AI - NSIS Installer & Uninstaller Hooks
-; Keeps user data intact on uninstall unless the user explicitly confirms deletion.
+; Keeps user data intact on uninstall unless the user explicitly checks "Delete application data".
 
 !macro NSIS_HOOK_POSTINSTALL
+  SetShellVarContext current
   CreateDirectory "$LOCALAPPDATA\VirtualOfficeAI"
   CreateDirectory "$LOCALAPPDATA\VirtualOfficeAI\data"
   CreateDirectory "$LOCALAPPDATA\VirtualOfficeAI\data\backups"
@@ -9,10 +10,9 @@
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
-  IfFileExists "$LOCALAPPDATA\VirtualOfficeAI\data\*.*" 0 _vo_keep_user_data
-    MessageBox MB_YESNO|MB_ICONQUESTION /SD IDNO \
-      "Apakah Anda juga ingin menghapus data lokal Virtual Office AI (proyek, tim, backup, dan konfigurasi .env) di $LOCALAPPDATA\VirtualOfficeAI\data?$\r$\n$\r$\nPilih NO (Disarankan) untuk menyimpan data Anda." \
-      IDNO _vo_keep_user_data
+  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $UpdateMode <> 1
+    SetShellVarContext current
     RMDir /r "$LOCALAPPDATA\VirtualOfficeAI"
-  _vo_keep_user_data:
+  ${EndIf}
 !macroend
