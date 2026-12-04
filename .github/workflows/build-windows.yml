@@ -19,11 +19,26 @@ jobs:
     runs-on: windows-latest
 
     steps:
+      - name: Enable Git long paths on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          git config --global core.longpaths true
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to set git global core.longpaths"
+          }
+          try {
+            git config --system core.longpaths true 2>&1 | Out-Null
+          } catch {
+            Write-Host "Skipped git system core.longpaths (global already enabled)."
+          }
+          $global:LASTEXITCODE = 0
+
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
@@ -152,7 +167,7 @@ jobs:
           }
 
       - name: Upload Windows Release Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: VirtualOfficeAI-Windows-Release
           path: dist-desktop/
