@@ -1,0 +1,6 @@
+{
+  "name": "Virtual Office PC",
+  "description": "A cozy stylized 3D diorama workplace for managing projects, departments, and AI teams.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
